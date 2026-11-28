@@ -1,11 +1,12 @@
 //! Change detection for GPU measurements (histogram, probe) of an adjustment snapshot.
 use filter_core::{
-    cpu_eval::{BasicAdjustments, BasicRows, LutStage},
+    cpu_eval::{BasicAdjustments, BasicRows, LutStage, VignetteStage},
     curve::CurveLut,
 };
 
-/// The uniform rows plus the baked tone curves and the active LUT. A LUT-only
-/// edit, or a curve-point drag once curves are active, leaves the rows unchanged,
+/// The uniform rows plus the baked tone curves, the active LUT and vignette. A
+/// LUT- or vignette-only edit, or a curve-point drag once curves are active, leaves
+/// the rows unchanged,
 /// so rows alone must not decide whether a measurement is current.
 /// Curves compare by content, since every `BasicAdjustments` rebuild bakes a new
 /// `Arc`. LUTs compare by `Arc` identity and strength: a rebuilt snapshot of the
@@ -15,6 +16,7 @@ pub struct RenderSnapshot {
     rows: BasicRows,
     curves: Option<std::sync::Arc<CurveLut>>,
     lut: Option<LutStage>,
+    vignette: Option<VignetteStage>,
 }
 impl RenderSnapshot {
     pub fn new(adjustments: &BasicAdjustments) -> Self {
@@ -22,12 +24,14 @@ impl RenderSnapshot {
             rows: *adjustments.uniform_rows(),
             curves: adjustments.curves().cloned(),
             lut: adjustments.lut().cloned(),
+            vignette: adjustments.vignette().copied(),
         }
     }
 }
 impl PartialEq for RenderSnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.rows == other.rows
+            && self.vignette == other.vignette
             && self.curves == other.curves // `Arc<T>` equality is by content.
             && match (&self.lut, &other.lut) {
                 (None, None) => true,

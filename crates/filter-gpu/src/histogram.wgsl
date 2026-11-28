@@ -1,20 +1,22 @@
 // Must match filter-core::histogram's flat readback layout (1040 u32 words).
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> params: BasicParams;
+// The proxy covers the whole source; `frame.xy` is the full source size in pixels.
+struct HistogramParams { basic: BasicParams, frame: vec4<f32> }
+@group(0) @binding(1) var<uniform> params: HistogramParams;
 @group(0) @binding(2) var<storage, read_write> counters: array<atomic<u32>,1040>;
 @group(0) @binding(3) var<uniform> curves: ToneCurves;
 @group(0) @binding(4) var lut_tex: texture_3d<f32>;
-@group(0) @binding(5) var<uniform> lutp: LutParams;
+@group(0) @binding(5) var<uniform> finish: FinishParams;
 var<workgroup> local_counts: array<atomic<u32>,1040>;
 
-fn accumulate(pixel: vec4<f32>) {
+fn accumulate(pixel: vec4<f32>, uv: vec2<f32>) {
     if pixel.a <= 0.0 { atomicAdd(&local_counts[1033],1u); return; }
     // Inspect exponent bits rather than relying on floating-point comparisons
     // against NaN under adapter/compiler floating-point optimizations.
     if any((bitcast<vec4<u32>>(pixel) & vec4(0x7f800000u)) == vec4(0x7f800000u)) {
         atomicAdd(&local_counts[1034],1u); return;
     }
-    let working = apply_basic(vec4(pixel.rgb / max(pixel.a,0.000001),pixel.a),params).rgb;
+    let working = apply_basic(vec4(pixel.rgb / max(pixel.a,0.000001),pixel.a),params.basic,uv,params.frame.xy).rgb;
     let output = output_linear_srgb(working);
     if any_nonfinite3(output) {
         atomicAdd(&local_counts[1034],1u); return;
@@ -41,7 +43,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>,
     workgroupBarrier();
     let size = textureDimensions(source);
     if id.x<size.x && id.y<size.y {
-        accumulate(textureLoad(source,vec2<i32>(id.xy),0));
+        let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+        accumulate(textureLoad(source,vec2<i32>(id.xy),0),uv);
     }
     // Every lane reaches both barriers, including out-of-bounds edge lanes.
     workgroupBarrier();

@@ -95,6 +95,18 @@ Headless tests do not open native dialogs, so check these by hand.
 - [ ] A log or video-range LUT looks wrong, as the hint says; a normal creative LUT looks plausible on dark and bright photos and on transparent pixels.
 - [ ] Repeat with `--software-gpu` on Linux and Windows.
 
+## Vignette
+
+Headless tests do not establish native interaction or latency, so check these by hand.
+
+- [ ] Drag **Amount** to −100 on a landscape and a portrait photo; the corners go to black and the falloff follows the image shape. One **Undo** returns to the value before the drag; double-click resets.
+- [ ] Set **Roundness** to +100 (circle) and −100 (rounded rectangle) on a non-square image, and sweep **Midpoint** and **Feather**; the preview follows without stalling and **Feather** 0 gives a narrow but smooth edge.
+- [ ] Zoom to 100% and pan across tile boundaries; the vignette has no seams and the refined tiles match the proxy. **Before/after** shows no vignette on the before side.
+- [ ] With a vignette and a LUT, the histogram and cursor color change at the corners; the cursor color differs between centre and corner pixels.
+- [ ] **Reset vignette** is disabled when neutral and resets all four controls in one undo step; **Reset adjustments** leaves the vignette alone.
+- [ ] Save a preset with Finishing, reset, load and apply it; the vignette returns. Export full-size and resized PNG/JPEG; the files match the preview, including transparent areas.
+- [ ] Repeat with `--software-gpu` on Linux and Windows.
+
 ## Presets
 
 - [ ] Save a preset, reset, load and apply it; the selected adjustments return. Loading alone leaves edits unchanged.

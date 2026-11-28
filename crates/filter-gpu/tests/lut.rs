@@ -406,7 +406,15 @@ fn probe_with_lut_matches_cpu_and_caches_the_lattice() {
         adjustments(&lut, 0.0),
     ] {
         generation += 1;
-        assert!(probe.try_submit(&device, &queue, pixel, &settings, generation));
+        assert!(probe.try_submit(
+            &device,
+            &queue,
+            pixel,
+            [0, 0],
+            [1, 1],
+            &settings,
+            generation
+        ));
         let deadline = Instant::now() + Duration::from_secs(30);
         let actual = loop {
             device.poll(wgpu::PollType::Poll).unwrap();

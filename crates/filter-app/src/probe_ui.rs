@@ -110,12 +110,12 @@ impl ProbeUi {
                 let pixel = image.pixels()
                     [xy[1] as usize * image.width() as usize + xy[0] as usize]
                     .map(|v| v.to_f32());
-                Some((xy, settings, pixel))
+                Some((xy, settings, pixel, [image.width(), image.height()]))
             });
         // Invalidate before collecting: old cursor/image/edit samples and errors
         // cannot appear under the current coordinates, even for a single frame.
         self.state
-            .set_target(request.map(|(xy, s, _)| (xy, RenderSnapshot::new(s))));
+            .set_target(request.map(|(xy, s, _, _)| (xy, RenderSnapshot::new(s))));
         let Ok(gpu) = &mut self.gpu else {
             return;
         };
@@ -125,8 +125,16 @@ impl ProbeUi {
         }
         if self.state.submitted != Some(self.state.generation)
             && self.state.error.is_none()
-            && let Some((_, settings, pixel)) = request
-            && gpu.try_submit(device, queue, pixel, settings, self.state.generation)
+            && let Some((xy, settings, pixel, frame)) = request
+            && gpu.try_submit(
+                device,
+                queue,
+                pixel,
+                xy,
+                frame,
+                settings,
+                self.state.generation,
+            )
         {
             self.state.submitted = Some(self.state.generation);
         }

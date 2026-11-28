@@ -241,7 +241,7 @@ fn slider(
     );
     paint_gradient(ui, strip, from, to);
     // Double-click returns a slider to neutral.
-    let reset = response.double_clicked() && *value != 0.0;
+    let reset = crate::slider::double_clicked(ui, &response) && *value != 0.0;
     if reset {
         *value = 0.0;
     }

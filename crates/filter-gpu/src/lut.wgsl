@@ -3,13 +3,8 @@
 // reference, so expect ~1 ulp differences). Only `textureLoad` reads the lattice:
 // hardware filtering is never used. Includers declare, next to `curves`:
 //   @group(0) @binding(4) var lut_tex: texture_3d<f32>;
-//   @group(0) @binding(5) var<uniform> lutp: LutParams;
-// Rows come from BasicAdjustments::lut_rows (all zero when the stage is skipped).
-struct LutParams {
-    dmin: vec4<f32>, // xyz domain min, w strength
-    dmax: vec4<f32>, // xyz domain max, w active (0.0 or 1.0)
-    inv: vec4<f32>,  // xyz 1 / (dmax - dmin), w f32(N - 1)
-}
+//   @group(0) @binding(5) var<uniform> finish: FinishParams;
+// Its parameters are FinishParams rows 0-2 (vignette.wgsl).
 fn lut_at(c: vec3<u32>) -> vec3<f32> {
     return textureLoad(lut_tex, vec3<i32>(c), 0).rgb;
 }
@@ -60,10 +55,10 @@ fn lut_stage(rgb: vec3<f32>) -> vec3<f32> {
     if any_nonfinite3(rgb) { return rgb; }
     let lin = output_linear_srgb(rgb);
     let e = vec3(encode_mirrored(lin.x), encode_mirrored(lin.y), encode_mirrored(lin.z));
-    let dmin = lutp.dmin.xyz;
-    let v = min(max(e, dmin), lutp.dmax.xyz);
-    let t = clamp((v - dmin) * lutp.inv.xyz, vec3(0.0), vec3(1.0));
-    let looked_up = lut_tetra(t, lutp.inv.w);
-    let e2 = e + lutp.dmin.w * (looked_up - v);
+    let dmin = finish.dmin.xyz;
+    let v = min(max(e, dmin), finish.dmax.xyz);
+    let t = clamp((v - dmin) * finish.inv.xyz, vec3(0.0), vec3(1.0));
+    let looked_up = lut_tetra(t, finish.inv.w);
+    let e2 = e + finish.dmin.w * (looked_up - v);
     return linear_srgb_to_working(vec3(decode_mirrored(e2.x), decode_mirrored(e2.y), decode_mirrored(e2.z)));
 }

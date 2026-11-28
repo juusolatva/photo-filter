@@ -1,6 +1,6 @@
 //! Look (LUT) section: load a `.cube` file, show its title and size, set the
-//! strength and remove it. The first Finishing control; vignette and grain have
-//! no controls. The LUT lives in `Finishing.lut` and `lut_strength`, so every
+//! strength and remove it. Grain has no controls yet; the vignette has its own
+//! section (`vignette_ui`). The LUT lives in `Finishing.lut` and `lut_strength`, so every
 //! action here is one ordinary undo step.
 use eframe::egui;
 use filter_core::{
@@ -183,7 +183,7 @@ fn strength_slider(ui: &mut egui::Ui, strength: &mut f32) -> bool {
             .update_while_editing(false),
     );
     // Double-click returns the slider to full strength.
-    let reset = response.double_clicked() && *strength != 1.0;
+    let reset = crate::slider::double_clicked(ui, &response) && *strength != 1.0;
     if reset {
         *strength = 1.0;
     }

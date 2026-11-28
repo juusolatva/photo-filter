@@ -83,7 +83,11 @@ impl Preview {
         self.frame = None;
         self.proxy_scale = (proxy.width() as f32 / source.width() as f32)
             .min(proxy.height() as f32 / source.height() as f32);
-        self.texture = Some(self.renderer.upload(&rs.device, &rs.queue, proxy));
+        self.texture = Some(
+            self.renderer
+                .upload(&rs.device, &rs.queue, proxy)
+                .with_source_size(source.width(), source.height()),
+        );
     }
 
     /// Paint the proxy, plus refined full-resolution tiles at high zoom.
@@ -767,6 +771,8 @@ impl PhotoApp {
         ui.separator();
         self.lut_controls(ui, ctx);
         ui.separator();
+        self.vignette_controls(ui);
+        ui.separator();
         self.preset_controls(ui, ctx);
         ui.separator();
         self.export_format_controls(ui);
@@ -871,6 +877,17 @@ impl PhotoApp {
         }
         if actions.load {
             self.load_lut(ctx);
+        }
+    }
+    fn vignette_controls(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        egui::CollapsingHeader::new("Vignette").show(ui, |ui| {
+            ui.add_enabled_ui(self.source.is_some(), |ui| {
+                changed = crate::vignette_ui::show(ui, &mut self.edit.finishing);
+            });
+        });
+        if changed {
+            self.edit_changed();
         }
     }
     fn curve_controls(&mut self, ui: &mut egui::Ui) {

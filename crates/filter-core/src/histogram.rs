@@ -82,15 +82,29 @@ impl Histogram {
     /// CPU reference for the GPU preview path. Reproduce its premultiplied f16
     /// upload and unpremultiplication before applying the canonical adjustments.
     /// Partial alpha counts once; hidden color and checkerboard never contribute.
+    /// The image is its own frame here; use [`Self::reference_preview_framed`]
+    /// for a proxy of a larger source.
     pub fn reference_preview(
         image: &ImageBuffer,
         settings: &BasicAdjustments,
     ) -> Result<Self, &'static str> {
+        let frame = [image.width() as f32, image.height() as f32];
+        Self::reference_preview_framed(image, settings, frame)
+    }
+    /// `reference_preview` for a proxy covering a whole source of `frame` =
+    /// `[width, height]` pixels. Position-dependent stages (the vignette) see each
+    /// proxy pixel centre as normalized source coordinates, as on the GPU.
+    pub fn reference_preview_framed(
+        image: &ImageBuffer,
+        settings: &BasicAdjustments,
+        frame: [f32; 2],
+    ) -> Result<Self, &'static str> {
+        let proxy = [image.width() as f32, image.height() as f32];
         if image.pixels().len() > u32::MAX as usize {
             return Err("Histogram pixel count exceeds u32");
         }
         let mut result = Self::default();
-        for p in image.pixels() {
+        for (i, p) in image.pixels().iter().enumerate() {
             let alpha = p[3].to_f32();
             if alpha <= 0.0 {
                 result.transparent += 1;
@@ -106,12 +120,18 @@ impl Histogram {
                 result.invalid += 1;
                 continue;
             }
-            let working = settings.pixel([
-                sampled[0] / alpha.max(0.000001),
-                sampled[1] / alpha.max(0.000001),
-                sampled[2] / alpha.max(0.000001),
-                alpha,
-            ]);
+            let width = image.width() as usize;
+            let uv = crate::cpu_eval::pixel_uv((i % width) as u32, (i / width) as u32, proxy);
+            let working = settings.pixel_at(
+                [
+                    sampled[0] / alpha.max(0.000001),
+                    sampled[1] / alpha.max(0.000001),
+                    sampled[2] / alpha.max(0.000001),
+                    alpha,
+                ],
+                uv,
+                frame,
+            );
             let rgb = color::rec2020_to_linear_srgb(working[..3].try_into().unwrap());
             if !rgb.iter().all(|v| v.is_finite()) {
                 result.invalid += 1;

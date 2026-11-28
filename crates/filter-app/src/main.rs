@@ -15,8 +15,10 @@ mod preset_ui;
 mod preview;
 mod probe_ui;
 mod resize;
+mod slider;
 mod snapshot;
 mod view;
+mod vignette_ui;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {

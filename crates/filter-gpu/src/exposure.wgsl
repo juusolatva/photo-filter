@@ -1,4 +1,9 @@
-struct Params { basic: BasicParams, output: vec4<f32>, uv_rect: vec4<f32>, rect: vec4<f32> }
+// `place` maps viewport_uv to normalized source coordinates (scale xy, offset zw)
+// and `frame` holds the full source size in pixels, for position-dependent stages.
+struct Params {
+    basic: BasicParams, output: vec4<f32>, uv_rect: vec4<f32>, rect: vec4<f32>,
+    place: vec4<f32>, frame: vec4<f32>,
+}
 @group(0) @binding(0) var source: texture_2d<f32>;
 // Physical framebuffer bounds (origin, size), and the compare split: fragments
 // left of `compare.x` show the unedited source. `compare.y`/`compare.z` enable
@@ -9,7 +14,7 @@ struct Viewport { bounds: vec4<f32>, compare: vec4<f32> }
 // Shared by all frames of a renderer, like `viewport`.
 @group(0) @binding(3) var<uniform> curves: ToneCurves;
 @group(0) @binding(4) var lut_tex: texture_3d<f32>;
-@group(0) @binding(5) var<uniform> lutp: LutParams;
+@group(0) @binding(5) var<uniform> finish: FinishParams;
 struct VertexOut { @builtin(position) position: vec4<f32> }
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> VertexOut {
     var uvs = array<vec2<f32>,6>(vec2(0.0,0.0),vec2(0.0,1.0),vec2(1.0,0.0),vec2(1.0,0.0),vec2(0.0,1.0),vec2(1.0,1.0));
@@ -58,7 +63,9 @@ fn clipping_overlay(composite: vec3<f32>, rgb: vec3<f32>, alpha: f32) -> vec3<f3
     let straight = vec4(sample.rgb / max(sample.a,0.000001),sample.a);
     var working = straight.rgb;
     if (in.position.x >= viewport.compare.x) {
-        working = apply_basic(straight,params.basic).rgb;
+        // One affine map of the shared viewport coordinate, like the sampling UV.
+        let source_uv = viewport_uv * params.place.xy + params.place.zw;
+        working = apply_basic(straight,params.basic,source_uv,params.frame.xy).rgb;
     }
     let rgb = output_linear_srgb(working);
     let checker = select(0.18,0.28, (u32(in.position.x/12.0)+u32(in.position.y/12.0))%2u==0u);

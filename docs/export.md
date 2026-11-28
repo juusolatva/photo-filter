@@ -34,6 +34,11 @@ conversion. Tiled export uploads one exactly sized LUT texture per export (not p
 it is exported as rendered, not as a `.cube` file: `.cube` export is not implemented.
 The f16 lattice carries its quantization into 16-bit output (see [the LUT stage](pointwise.md#cube-lut-look)).
 
+The vignette is captured in the same snapshot. Tiles evaluate it at integer global source
+pixel coordinates, so it is seamless across tiles and identical to an untiled render, and a
+resized export area-reduces the vignetted full-resolution pixels (see
+[the vignette stage](pointwise.md#vignette)).
+
 Resizing area-filters the rendered full-resolution row bands on the CPU, after all
 implemented pointwise adjustments and before output color conversion, alpha flattening,
 dithering and quantization. It averages premultiplied linear Rec.2020 RGB and alpha,

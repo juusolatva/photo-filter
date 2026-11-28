@@ -45,9 +45,10 @@ fn exposure_shader(device: &wgpu::Device, body: &str) -> wgpu::ShaderModule {
         label: Some("exposure shader"),
         source: wgpu::ShaderSource::Wgsl(
             format!(
-                "{}\n{}\n{}\n{body}",
+                "{}\n{}\n{}\n{}\n{body}",
                 include_str!("working.wgsl"),
                 include_str!("lut.wgsl"),
+                include_str!("vignette.wgsl"),
                 include_str!("output.wgsl")
             )
             .into(),
@@ -67,12 +68,44 @@ pub struct SourceTexture {
     view: wgpu::TextureView,
     width: u32,
     height: u32,
+    placement: Placement,
+}
+/// Where an uploaded texture sits in its whole source image, for
+/// position-dependent stages (the vignette): the texture's origin and extent in
+/// normalized source coordinates, and the full source size in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Placement {
+    origin: [f64; 2],
+    extent: [f64; 2],
+    frame: [f32; 2],
+}
+impl SourceTexture {
+    /// Declare that this texture is a reduced copy (proxy) of a whole source of
+    /// `width` x `height` pixels, so position-dependent stages use the source
+    /// aspect. Textures from `upload_region` already know their source.
+    ///
+    /// # Panics
+    /// Panics if either dimension is zero.
+    #[must_use]
+    pub fn with_source_size(mut self, width: u32, height: u32) -> Self {
+        assert!(width > 0 && height > 0, "source size must be positive");
+        self.placement = Placement {
+            origin: [0.0; 2],
+            extent: [1.0; 2],
+            frame: [width as f32, height as f32],
+        };
+        self
+    }
 }
 #[derive(Clone)]
 pub struct ExposureFrame {
     pub bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
+    placement: Placement,
 }
+/// Rows of the viewport `Params` uniform: basic rows, output flags, texture UV
+/// rect, viewport rect, source placement and source size.
+type FrameRows = [[f32; 4]; BASIC_ROWS + 5];
 
 /// Reusable staging memory for a viewport's many small uniform updates.
 /// Flush after updating all frames and before submitting their paint pass.
@@ -91,7 +124,7 @@ impl ExposureUpdates {
             encoder: None,
         }
     }
-    fn write(&mut self, target: &wgpu::Buffer, params: &[[f32; 4]; BASIC_ROWS + 3]) {
+    fn write(&mut self, target: &wgpu::Buffer, params: &FrameRows) {
         let encoder = self.encoder.get_or_insert_with(|| {
             self.device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -276,7 +309,7 @@ impl ExposureRenderer {
         write_curves(queue, &self.curves, adjustments);
     }
     /// Finishing LUT for all frames of this renderer, like [`Self::set_curves`].
-    /// Always call it beside `set_curves`: it writes the 48-byte params (which
+    /// Always call it beside `set_curves`: it writes the 80-byte Finishing params (which
     /// switch the stage off when no LUT is active) and uploads the lattice only when
     /// it changed. Never blocks. An error leaves the stage off.
     pub fn set_lut(
@@ -377,10 +410,16 @@ impl ExposureRenderer {
             },
             texture.size(),
         );
+        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
         Ok(SourceTexture {
             view: texture.create_view(&Default::default()),
             width: region.width,
             height: region.height,
+            placement: Placement {
+                origin: [f64::from(region.x) / w, f64::from(region.y) / h],
+                extent: [f64::from(region.width) / w, f64::from(region.height) / h],
+                frame: [image.width() as f32, image.height() as f32],
+            },
         })
     }
     /// Exposure-only viewport, with the same [-5, 5] EV contract as EditState.
@@ -429,7 +468,7 @@ impl ExposureRenderer {
         uv: [f32; 4],
         rect: [f32; 4],
     ) -> ExposureFrame {
-        let params = self.frame_params(adjustments, uv, rect);
+        let params = self.frame_params(source.placement, adjustments, uv, rect);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("exposure parameters"),
             contents: bytemuck::cast_slice(&params),
@@ -468,6 +507,7 @@ impl ExposureRenderer {
         ExposureFrame {
             bind_group,
             uniform,
+            placement: source.placement,
         }
     }
     /// Stage an update to a reusable frame; flush updates before painting it.
@@ -481,19 +521,25 @@ impl ExposureRenderer {
         uv: [f32; 4],
         rect: [f32; 4],
     ) {
-        updates.write(&frame.uniform, &self.frame_params(adjustments, uv, rect));
+        updates.write(
+            &frame.uniform,
+            &self.frame_params(frame.placement, adjustments, uv, rect),
+        );
     }
     fn frame_params(
         &self,
+        placement: Placement,
         adjustments: &BasicAdjustments,
         uv: [f32; 4],
         rect: [f32; 4],
-    ) -> [[f32; 4]; BASIC_ROWS + 3] {
-        let mut params = [[0.0; 4]; BASIC_ROWS + 3];
+    ) -> FrameRows {
+        let mut params = [[0.0; 4]; BASIC_ROWS + 5];
         params[..BASIC_ROWS].copy_from_slice(adjustments.uniform_rows());
         params[BASIC_ROWS][0] = if self.target_is_srgb { 1.0 } else { 0.0 };
         params[BASIC_ROWS + 1] = uv;
         params[BASIC_ROWS + 2] = rect;
+        params[BASIC_ROWS + 3] = source_place(placement, uv, rect);
+        params[BASIC_ROWS + 4] = [placement.frame[0], placement.frame[1], 0.0, 0.0];
         params
     }
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, frame: &ExposureFrame) {
@@ -501,4 +547,20 @@ impl ExposureRenderer {
         pass.set_bind_group(0, &frame.bind_group, &[]);
         pass.draw(0..6, 0..1);
     }
+}
+/// Affine map from viewport UV to normalized source coordinates (scale xy, offset
+/// zw), folded in f64 from the same chain the fragment shader samples through:
+/// `texture_uv = uv.xy + (viewport_uv - rect.xy) / rect.zw * uv.zw`, then
+/// `source_uv = origin + texture_uv * extent`.
+fn source_place(placement: Placement, uv: [f32; 4], rect: [f32; 4]) -> [f32; 4] {
+    let [u, r] = [uv, rect].map(|v| v.map(f64::from));
+    std::array::from_fn::<f32, 4, _>(|i| {
+        let c = i % 2;
+        let scale = u[2 + c] / r[2 + c] * placement.extent[c];
+        if i < 2 {
+            scale as f32
+        } else {
+            (placement.origin[c] + u[c] * placement.extent[c] - r[c] * scale) as f32
+        }
+    })
 }

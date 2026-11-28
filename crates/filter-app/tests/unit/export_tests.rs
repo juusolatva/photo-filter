@@ -1400,3 +1400,94 @@ fn large_image_exports_apply_a_65_cubed_lut_across_tiles() {
     assert!(reader.next_row().unwrap().is_none());
     report("LUT pixels", &case, started);
 }
+
+fn vignette_snapshot(amount: f32) -> BasicAdjustments {
+    let mut edit = filter_core::edit::EditState::default();
+    edit.finishing.vignette_amount = amount;
+    edit.finishing.vignette_midpoint = 0.3;
+    edit.finishing.vignette_feather = 0.5;
+    BasicAdjustments::new(&edit).unwrap()
+}
+
+#[test]
+#[ignore = "requires a software GPU"]
+fn image_exports_apply_the_vignette_relative_to_the_whole_image_across_tiles() {
+    let (device, queue) = software_device(wgpu::Limits::default());
+    let (w, h) = (53u32, 11u32);
+    let image = gradient_source(w, h);
+    let snapshot = vignette_snapshot(-0.8);
+    assert!(snapshot.vignette().is_some());
+    let directory = tempfile::tempdir().unwrap();
+    let case = ExportCase {
+        device: &device,
+        queue: &queue,
+        source: &image,
+        exif: None,
+        adjustments: &snapshot,
+    };
+    let frame = [w as f32, h as f32];
+    let mut exports = Vec::new();
+    // Tile edges that do not divide the image: the gain must not restart per tile.
+    for tile_edge in [13, 17] {
+        let path = directory.path().join(format!("vignette{tile_edge}.png"));
+        case.run(
+            &path,
+            ExportFormat::Png(PngOptions::default()),
+            tile_edge,
+            ExportResize::Full,
+        );
+        let mut reader = png_reader(&path);
+        let mut rgb = Vec::new();
+        for y in 0..h {
+            let row = reader.next_row().unwrap().unwrap();
+            for (x, bytes) in row.data().as_chunks::<8>().0.iter().enumerate() {
+                let original = image.pixels()[(y * w) as usize + x];
+                let uv = filter_core::cpu_eval::pixel_uv(x as u32, y, frame);
+                let working = snapshot
+                    .pixel_at(original.map(half::f16::to_f32), uv, frame)
+                    .map(|v| half::f16::from_f32(v).to_f32());
+                let expected = encoded_srgb(working).map(|c| (c * 65535.0).round() as i32);
+                let actual: [u16; 3] =
+                    std::array::from_fn(|c| u16::from_be_bytes([bytes[c * 2], bytes[c * 2 + 1]]));
+                for c in 0..3 {
+                    assert!(
+                        (i32::from(actual[c]) - expected[c]).abs() <= 128,
+                        "tile {tile_edge} pixel ({x}, {y}) channel {c}: {} vs {}",
+                        actual[c],
+                        expected[c]
+                    );
+                }
+                rgb.push(actual);
+            }
+        }
+        reader.finish().unwrap();
+        let at = |x: u32, y: u32| rgb[(y * w + x) as usize];
+        let centre = at(w / 2, h / 2);
+        // The gradient brightens toward the right, so compare against the same
+        // row of a vignette-free export instead of across columns.
+        let plain = BasicAdjustments::default();
+        let neutral = |x: u32, y: u32| {
+            encoded_srgb(plain.pixel(image.pixels()[(y * w + x) as usize].map(half::f16::to_f32)))
+                .map(|c| (c * 65535.0).round() as i32)
+        };
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let (dark, plain) = (at(x, y), neutral(x, y));
+            assert!(
+                (0..3).all(|c| i32::from(dark[c]) < plain[c]),
+                "corner ({x}, {y}) is darker than without the vignette"
+            );
+        }
+        let centre_plain = neutral(w / 2, h / 2);
+        for c in 0..3 {
+            assert!(
+                (i32::from(centre[c]) - centre_plain[c]).abs() <= 128,
+                "centre is untouched"
+            );
+        }
+        exports.push(rgb);
+    }
+    assert_eq!(
+        exports[0], exports[1],
+        "tile size does not change the result"
+    );
+}

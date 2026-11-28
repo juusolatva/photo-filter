@@ -36,7 +36,7 @@ fn inactive_lut_is_bit_identical_to_no_lut() {
     ];
     let off = engine(&with_lut(invert(), 0.0));
     assert!(off.lut().is_none());
-    assert_eq!(off.lut_rows(), [[0.0; 4]; 3]);
+    assert_eq!(off.finish_rows(), [[0.0; 4]; 5]);
     assert_eq!(off.uniform_rows(), plain.uniform_rows());
     for p in samples {
         let (a, b) = (off.pixel(p), plain.pixel(p));
@@ -119,7 +119,7 @@ fn custom_domains_map_the_input_only() {
     );
     let lut = parse_cube(text.as_bytes()).unwrap();
     let adjustments = engine(&with_lut(lut, 1.0));
-    let rows = adjustments.lut_rows();
+    let rows = adjustments.finish_rows();
     assert_eq!(rows[0], [-0.5, -0.5, -0.5, 1.0]);
     assert_eq!(rows[1], [1.5, 1.5, 1.5, 1.0]);
     assert_eq!(rows[2], [0.5, 0.5, 0.5, 1.0]);
@@ -173,19 +173,20 @@ fn lut_only_edits_are_renderable_and_not_neutral() {
     assert_eq!(looked.uniform_rows(), neutral.uniform_rows());
     assert_eq!(looked.lut().unwrap().strength, 1.0);
     assert!(engine(&with_lut(identity(2), 0.0)).is_neutral());
-    assert_eq!(engine(&with_lut(identity(2), 0.3)).lut_rows()[0][3], 0.3);
+    assert_eq!(engine(&with_lut(identity(2), 0.3)).finish_rows()[0][3], 0.3);
     let mut grained = with_lut(identity(2), 1.0);
     grained.finishing.grain_amount = 0.2;
     assert!(BasicAdjustments::new(&grained).is_err());
     let mut vignette = with_lut(identity(2), 1.0);
     vignette.finishing.vignette_amount = 0.2;
-    assert!(BasicAdjustments::new(&vignette).is_err());
+    let vignetted = engine(&vignette);
+    assert!(vignetted.vignette().is_some() && vignetted.lut().is_some());
     assert_eq!(EditState::default().finishing.lut, LutSlot::None);
     assert_eq!(EditState::default().finishing.lut_strength, 1.0);
 }
 
 #[test]
-fn lut_rows_use_the_same_f32_values_as_the_cpu_stage() {
+fn finish_rows_use_the_same_f32_values_as_the_cpu_stage() {
     let lut = parse_cube(
         cube_text(5, "DOMAIN_MIN 0 -1 0.25\nDOMAIN_MAX 3 2 1.75", |r, g, b| {
             [r, g, b].map(|v| v as f32 / 4.0)
@@ -193,7 +194,7 @@ fn lut_rows_use_the_same_f32_values_as_the_cpu_stage() {
         .as_bytes(),
     )
     .unwrap();
-    let rows = engine(&with_lut(lut, 0.75)).lut_rows();
+    let rows = engine(&with_lut(lut, 0.75)).finish_rows();
     assert_eq!(rows[0], [0.0, -1.0, 0.25, 0.75]);
     assert_eq!(rows[1], [3.0, 2.0, 1.75, 1.0]);
     assert_eq!(rows[2], [1.0 / 3.0, 1.0 / 3.0, 1.0 / 1.5, 4.0]);

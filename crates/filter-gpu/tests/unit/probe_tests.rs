@@ -111,11 +111,11 @@ fn source_probe_matches_cpu_bounds_jobs_and_recovers_failed_maps() {
     for (i, pixel) in pixels.into_iter().enumerate() {
         let a = &settings[i % settings.len()];
         let b = &settings[(i + 1) % settings.len()];
-        assert!(gpu.try_submit(&device, &queue, pixel, a, 1));
+        assert!(gpu.try_submit(&device, &queue, pixel, [0, 0], [1, 1], a, 1));
         // Different source pixel/edit with the first job still pending.
         let replacement = [0.125, 0.25, 0.5, 0.5];
-        assert!(gpu.try_submit(&device, &queue, replacement, b, 2));
-        assert!(!gpu.try_submit(&device, &queue, pixel, a, 3));
+        assert!(gpu.try_submit(&device, &queue, replacement, [0, 0], [1, 1], b, 2));
+        assert!(!gpu.try_submit(&device, &queue, pixel, [0, 0], [1, 1], a, 3));
         let results = collect(&mut gpu, &device, 2);
         assert_eq!((results[0].0, results[1].0), (1, 2));
         compare(results[0].1, ProbeSample::reference(pixel, a));
@@ -139,7 +139,7 @@ fn source_probe_matches_cpu_bounds_jobs_and_recovers_failed_maps() {
             "failed readback must not unmap an idle buffer"
         );
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        assert!(gpu.try_submit(&device, &queue, [0.25; 4], &neutral, 11));
+        assert!(gpu.try_submit(&device, &queue, [0.25; 4], [0, 0], [1, 1], &neutral, 11));
         assert_ne!(old, *gpu.readback.first_buffer());
         let results = collect(&mut gpu, &device, 1);
         assert_eq!(results[0].0, 11);

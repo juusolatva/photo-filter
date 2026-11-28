@@ -45,8 +45,8 @@ impl GpuProbe {
             cache: None,
         });
         let pixel = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("color probe source pixel"),
-            contents: bytemuck::cast_slice(&[0.0_f32; 4]),
+            label: Some("color probe source pixel and position"),
+            contents: bytemuck::cast_slice(&[0.0_f32; 8]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -111,22 +111,30 @@ impl GpuProbe {
         self.readback.is_pending()
     }
     /// Input is one original straight-alpha linear Rec.2020 pixel, not a
-    /// premultiplied viewport texel. Returns false while both slots are occupied.
-    /// The caller coalesces pointer/edit changes; this method never polls/waits.
+    /// premultiplied viewport texel, at integer source coordinates `xy` of a
+    /// `width` x `height` source (`frame`; the vignette needs the position).
+    /// Returns false while both slots are occupied. The caller coalesces
+    /// pointer/edit changes; this method never polls/waits.
+    #[allow(clippy::too_many_arguments)]
     pub fn try_submit(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pixel: [f32; 4],
+        xy: [u32; 2],
+        frame: [u32; 2],
         settings: &BasicAdjustments,
         generation: u64,
     ) -> bool {
+        let frame = frame.map(|v| v as f32);
+        let uv = filter_core::cpu_eval::pixel_uv(xy[0], xy[1], frame);
+        let probe = [pixel, [uv[0], uv[1], frame[0], frame[1]]];
         // Only fails for a lattice beyond the device limit, which `new` rules out.
         if self.lut.set(queue, settings).is_err() {
             return false;
         }
         self.readback.submit(device, generation, |readback| {
-            queue.write_buffer(&self.pixel, 0, bytemuck::cast_slice(&pixel));
+            queue.write_buffer(&self.pixel, 0, bytemuck::cast_slice(&probe));
             queue.write_buffer(
                 &self.params,
                 0,

@@ -59,9 +59,11 @@ fn cat16_maps_white_to_the_selected_relative_chromaticity() {
 fn neutral_is_exact_and_parallel_evaluation_keeps_alpha() {
     let pixels = vec![[-0.5, 0.125, 3.0, 0.0], [0.0, 1.0, 0.25, 0.5]];
     let mut actual = pixels.clone();
-    BasicAdjustments::default().apply(&mut actual);
+    BasicAdjustments::default().apply(&mut actual, 1);
     assert_eq!(actual, pixels);
-    BasicAdjustments::exposure(1.0).unwrap().apply(&mut actual);
+    BasicAdjustments::exposure(1.0)
+        .unwrap()
+        .apply(&mut actual, 2);
     for (p, q) in pixels.iter().zip(actual) {
         assert_eq!(q, [p[0] * 2.0, p[1] * 2.0, p[2] * 2.0, p[3]]);
     }
