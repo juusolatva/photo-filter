@@ -19,7 +19,7 @@ Native Rust/egui photo editor for Linux and Windows. Read `README.md` for implem
 
 - Use locked dependencies. Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` for code changes.
 - For GPU changes, run `cargo test --workspace --locked -- --ignored --skip large_image_exports --test-threads=1 --nocapture`. Tests require a software adapter and must fail rather than silently skip if it is unavailable.
-- For export, resize or tile/readback changes, also run `cargo test -p filter-app --locked large_image_exports -- --ignored --test-threads=1 --nocapture`; the 36.6MP regression needs about 800 MiB RAM and several minutes in debug builds.
+- For export, resize or tile/readback changes, also run `cargo test -p filter-app --locked large_image_exports -- --ignored --test-threads=1 --nocapture`; the 36.6MP regression needs about 800 MiB RAM and a minute or two (test builds are optimized; see `[profile.test]` in `Cargo.toml`).
 - CI runs Linux/Vulkan (lavapipe) and Windows/DX12 (WARP). Do not relax rendering tolerances to conceal adapter-specific failures; inspect coordinates, color transforms and alpha handling first.
 - Headless checks do not establish native dialog behavior, desktop responsiveness or refinement latency. Report those limits accurately.
 - Update the relevant docs and implementation status in `PLAN.md` when behavior changes.
