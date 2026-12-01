@@ -308,18 +308,12 @@ fn basic_stages_match_cpu_in_f32_and_across_half_float_tiles() {
         let image = test_image(w, h);
         let pixels: Vec<[f32; 4]> = image.pixels().iter().map(|p| p.map(f16::to_f32)).collect();
         let code = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            include_str!("../src/working.wgsl"),
-            include_str!("../src/lut.wgsl"),
-            include_str!("../src/vignette.wgsl"),
-            include_str!("../src/output.wgsl"),
+            "{}{}",
+            filter_gpu::PIPELINE_WGSL,
             r#"
             @group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
             @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
             @group(0) @binding(2) var<uniform> params: BasicParams;
-            @group(0) @binding(3) var<uniform> curves: ToneCurves;
-            @group(0) @binding(4) var lut_tex: texture_3d<f32>;
-            @group(0) @binding(5) var<uniform> finish: FinishParams;
             @compute @workgroup_size(64)
             fn main(@builtin(global_invocation_id) id:vec3<u32>) {
                 // No snapshot here has a vignette, so the position is unused.
@@ -423,16 +417,22 @@ fn basic_stages_match_cpu_in_f32_and_across_half_float_tiles() {
                         binding: 2,
                         resource: uniform.as_entire_binding(),
                     },
+                ],
+            });
+            let stage_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(1),
+                entries: &[
                     wgpu::BindGroupEntry {
-                        binding: 3,
+                        binding: 0,
                         resource: curves.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 4,
+                        binding: 1,
                         resource: wgpu::BindingResource::TextureView(&lut_view),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 5,
+                        binding: 2,
                         resource: lut_params.as_entire_binding(),
                     },
                 ],
@@ -442,6 +442,7 @@ fn basic_stages_match_cpu_in_f32_and_across_half_float_tiles() {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &bindings, &[]);
+                pass.set_bind_group(1, &stage_bindings, &[]);
                 pass.dispatch_workgroups((pixels.len() as u32).div_ceil(64), 1, 1);
             }
             encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);

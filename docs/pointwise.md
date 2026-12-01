@@ -434,9 +434,11 @@ nodes is f32 and continuous, but the lattice carries f16 quantization (a step of
 Output is not bit-accurate to the decimal values in the file. Lattice values must satisfy
 `|v| <= 8`.
 
-**GPU plumbing.** The LUT lives outside `BasicParams`, which stays 256 bytes. Each of the
-viewport, tiled, histogram and probe shaders declares binding 4 (`lut_tex`) and binding 5
-(`finish: FinishParams`, 80 bytes, declared in `vignette.wgsl`; rows 0-2 are the LUT's
+**GPU plumbing.** The LUT lives outside `BasicParams`, which stays 256 bytes. The shared
+stage resources are declared once in `stages.wgsl` and bound at `@group(1)` by every
+pipeline (viewport, tiled, histogram, probe) through one layout from the `stages` module:
+binding 0 is the `curves` table, binding 1 `lut_tex` and binding 2
+`finish: FinishParams` (80 bytes; rows 0-2 are the LUT's
 domain minimum and strength, domain maximum and an active flag, reciprocal width and
 `N - 1`; rows 3-4 belong to the [vignette](#vignette)). The shared `lut.wgsl` holds `lut_at`, `lut_tetra` and
 `lut_stage`. The viewport, histogram and probe each own one fixed 65^3 texture and params

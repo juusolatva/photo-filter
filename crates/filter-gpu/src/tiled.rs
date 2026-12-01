@@ -1,4 +1,5 @@
 //! One-tile-per-submit working-space basic adjustments and asynchronous, row-padded readback.
+use crate::stages;
 use anyhow::{Context, Result, bail, ensure};
 use filter_core::{ImageBuffer, cpu_eval::BasicAdjustments, lut::CubeLut};
 use half::f16;
@@ -94,6 +95,8 @@ struct TiledLut {
 }
 pub struct TiledRenderer {
     pipeline: wgpu::ComputePipeline,
+    pass_layout: wgpu::BindGroupLayout,
+    stage_layout: wgpu::BindGroupLayout,
     /// Bound when no LUT is active; its contents are never read.
     dummy_lut: wgpu::TextureView,
     /// Created once per distinct LUT, not per tile.
@@ -103,9 +106,28 @@ pub struct TiledRenderer {
 impl TiledRenderer {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = super::pipeline_shader(device, include_str!("tiled.wgsl"));
+        let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile pass bindings"),
+            entries: &[
+                stages::source_texture(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                stages::uniform(2, wgpu::ShaderStages::COMPUTE, None),
+            ],
+        });
+        let stage_layout = stages::layout(device);
+        let layout = stages::pipeline_layout(device, "tile layout", &pass_layout, &stage_layout);
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("working-space tiled pipeline"),
-            layout: None,
+            layout: Some(&layout),
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
@@ -114,6 +136,8 @@ impl TiledRenderer {
         let dummy = crate::lut::lut_texture(device, "inactive tile LUT", 1);
         Self {
             pipeline,
+            pass_layout,
+            stage_layout,
             dummy_lut: crate::lut::lut_view(&dummy),
             lut: Mutex::new(None),
             lut_uploads: AtomicU64::new(0),
@@ -275,7 +299,7 @@ impl TiledRenderer {
         super::write_curves(queue, &curves, adjustments);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tile bindings"),
-            layout: &self.pipeline.get_bind_group_layout(0),
+            layout: &self.pass_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -293,20 +317,16 @@ impl TiledRenderer {
                     binding: 2,
                     resource: uniform.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: curves.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: lut_params.as_entire_binding(),
-                },
             ],
         });
+        let stage_bindings = stages::bind_group(
+            device,
+            &self.stage_layout,
+            "tile stage bindings",
+            &curves,
+            &lut_view,
+            &lut_params,
+        );
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tile readback"),
             size,
@@ -318,6 +338,7 @@ impl TiledRenderer {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(stages::GROUP, &stage_bindings, &[]);
             pass.dispatch_workgroups(tile.width.div_ceil(8), tile.height.div_ceil(8), 1);
         }
         encoder.copy_texture_to_buffer(

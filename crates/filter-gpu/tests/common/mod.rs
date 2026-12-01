@@ -179,20 +179,14 @@ pub struct Runner {
 impl Runner {
     pub fn new(device: &wgpu::Device) -> Self {
         let code = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            include_str!("../../src/working.wgsl"),
-            include_str!("../../src/lut.wgsl"),
-            include_str!("../../src/vignette.wgsl"),
-            include_str!("../../src/output.wgsl"),
+            "{}{}",
+            filter_gpu::PIPELINE_WGSL,
             r#"
             @group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
             @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
             @group(0) @binding(2) var<uniform> params: BasicParams;
-            @group(0) @binding(3) var<uniform> curves: ToneCurves;
-            @group(0) @binding(4) var lut_tex: texture_3d<f32>;
-            @group(0) @binding(5) var<uniform> finish: FinishParams;
             // Per pixel: normalized source uv (xy) and source size in pixels (zw).
-            @group(0) @binding(6) var<storage, read> positions: array<vec4<f32>>;
+            @group(0) @binding(3) var<storage, read> positions: array<vec4<f32>>;
             @compute @workgroup_size(64)
             fn main(@builtin(global_invocation_id) id:vec3<u32>) {
                 if id.x < arrayLength(&input) {
@@ -281,10 +275,16 @@ impl Runner {
                 entry(0, source.as_entire_binding()),
                 entry(1, output.as_entire_binding()),
                 entry(2, params.as_entire_binding()),
-                entry(3, curves.as_entire_binding()),
-                entry(4, wgpu::BindingResource::TextureView(&lut_view)),
-                entry(5, lut_params.as_entire_binding()),
-                entry(6, positions.as_entire_binding()),
+                entry(3, positions.as_entire_binding()),
+            ],
+        });
+        let stage_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(1),
+            entries: &[
+                entry(0, curves.as_entire_binding()),
+                entry(1, wgpu::BindingResource::TextureView(&lut_view)),
+                entry(2, lut_params.as_entire_binding()),
             ],
         });
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -292,6 +292,7 @@ impl Runner {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bindings, &[]);
+            pass.set_bind_group(1, &stage_bindings, &[]);
             pass.dispatch_workgroups((input.len() as u32).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);

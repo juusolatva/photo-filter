@@ -1,5 +1,5 @@
 //! Fixed-size, double-buffered asynchronous source-pixel measurements.
-use crate::readback::Readback;
+use crate::{readback::Readback, stages};
 use anyhow::{Result, bail, ensure};
 use filter_core::{
     cpu_eval::{BasicAdjustments, BasicRows},
@@ -20,6 +20,7 @@ pub struct GpuProbe {
     lut: crate::lut::FinishingGpu,
     output: wgpu::Buffer,
     bindings: wgpu::BindGroup,
+    stage_bindings: wgpu::BindGroup,
     readback: Readback<u64>,
 }
 impl GpuProbe {
@@ -36,9 +37,21 @@ impl GpuProbe {
         );
         super::ensure_curve_limits(device)?;
         let shader = super::pipeline_shader(device, include_str!("probe.wgsl"));
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("color probe pass bindings"),
+            entries: &[
+                stages::uniform(0, compute, None),
+                stages::uniform(1, compute, None),
+                stages::storage(2),
+            ],
+        });
+        let stage_layout = stages::layout(device);
+        let layout =
+            stages::pipeline_layout(device, "color probe layout", &pass_layout, &stage_layout);
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("source pixel color probe"),
-            layout: None,
+            layout: Some(&layout),
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
@@ -64,7 +77,7 @@ impl GpuProbe {
         });
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("color probe bindings"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &pass_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -78,20 +91,16 @@ impl GpuProbe {
                     binding: 2,
                     resource: output.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: curves.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(lut.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: lut.params().as_entire_binding(),
-                },
             ],
         });
+        let stage_bindings = stages::bind_group(
+            device,
+            &stage_layout,
+            "color probe stage bindings",
+            &curves,
+            lut.view(),
+            lut.params(),
+        );
         Ok(Self {
             pipeline,
             pixel,
@@ -100,6 +109,7 @@ impl GpuProbe {
             lut,
             output,
             bindings,
+            stage_bindings,
             readback: Readback::new(device, "Color probe", BYTES),
         })
     }
@@ -148,6 +158,7 @@ impl GpuProbe {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bindings, &[]);
+                pass.set_bind_group(stages::GROUP, &self.stage_bindings, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
             encoder.copy_buffer_to_buffer(&self.output, 0, readback, 0, BYTES);

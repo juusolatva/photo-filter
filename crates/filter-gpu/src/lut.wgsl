@@ -1,10 +1,8 @@
 // Finishing 3D LUT stage. Mirrors filter-core::lut::CubeLut::tetra and
 // cpu_eval::lut_stage expression for expression (no fma contraction in the CPU
 // reference, so expect ~1 ulp differences). Only `textureLoad` reads the lattice:
-// hardware filtering is never used. Includers declare, next to `curves`:
-//   @group(0) @binding(4) var lut_tex: texture_3d<f32>;
-//   @group(0) @binding(5) var<uniform> finish: FinishParams;
-// Its parameters are FinishParams rows 0-2 (vignette.wgsl).
+// hardware filtering is never used. It reads `lut_tex` and FinishParams rows 0-2
+// (`finish`), declared in stages.wgsl.
 fn lut_at(c: vec3<u32>) -> vec3<f32> {
     return textureLoad(lut_tex, vec3<i32>(c), 0).rgb;
 }

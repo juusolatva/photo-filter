@@ -10,6 +10,7 @@ mod histogram;
 mod lut;
 mod probe;
 mod readback;
+mod stages;
 pub use probe::GpuProbe;
 mod tiled;
 pub use histogram::GpuHistogram;
@@ -40,19 +41,27 @@ fn ensure_curve_limits(device: &wgpu::Device) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// WGSL of the shared pointwise stages (`apply_basic` and the output helpers).
+/// A shader that appends an entry point must bind the shared stage resources
+/// (curve tables, LUT texture, Finishing params) at `@group(1)` as declared at
+/// the top, and keep its own resources in `@group(0)`.
+pub const PIPELINE_WGSL: &str = concat!(
+    include_str!("stages.wgsl"),
+    "\n",
+    include_str!("working.wgsl"),
+    "\n",
+    include_str!("lut.wgsl"),
+    "\n",
+    include_str!("vignette.wgsl"),
+    "\n",
+    include_str!("output.wgsl"),
+    "\n",
+);
+
 fn pipeline_shader(device: &wgpu::Device, body: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("pipeline shader"),
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                "{}\n{}\n{}\n{}\n{body}",
-                include_str!("working.wgsl"),
-                include_str!("lut.wgsl"),
-                include_str!("vignette.wgsl"),
-                include_str!("output.wgsl")
-            )
-            .into(),
-        ),
+        source: wgpu::ShaderSource::Wgsl(format!("{PIPELINE_WGSL}{body}").into()),
     })
 }
 
@@ -65,6 +74,8 @@ pub struct ViewportRenderer {
     viewport: wgpu::Buffer,
     curves: wgpu::Buffer,
     finishing: lut::FinishingGpu,
+    /// The shared stage group over `curves` and `finishing`, bound for every frame.
+    stages: wgpu::BindGroup,
 }
 pub struct SourceTexture {
     view: wgpu::TextureView,
@@ -192,44 +203,12 @@ impl ViewportRenderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(curve::UNIFORM_BYTES as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(lut::PARAM_BYTES),
-                    },
-                    count: None,
-                },
             ],
         });
+        let stage_layout = stages::layout(device);
         let shader = pipeline_shader(device, include_str!("viewport.wgsl"));
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("viewport layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let pipeline_layout =
+            stages::pipeline_layout(device, "viewport layout", &layout, &stage_layout);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("viewport pipeline"),
             layout: Some(&pipeline_layout),
@@ -261,13 +240,23 @@ impl ViewportRenderer {
             contents: bytemuck::cast_slice(&[0.0_f32, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let curves = curve_buffer(device, "viewport tone curves");
+        let stages = stages::bind_group(
+            device,
+            &stage_layout,
+            "viewport stage bindings",
+            &curves,
+            finishing.view(),
+            finishing.params(),
+        );
         Ok(Self {
             pipeline,
             layout,
             target_is_srgb: format.is_srgb(),
             viewport,
-            curves: curve_buffer(device, "viewport tone curves"),
+            curves,
             finishing,
+            stages,
         })
     }
     /// Set physical viewport origin/size before painting. All frames from this
@@ -465,18 +454,6 @@ impl ViewportRenderer {
                     binding: 2,
                     resource: uniform.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.curves.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(self.finishing.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.finishing.params().as_entire_binding(),
-                },
             ],
         });
         ViewportFrame {
@@ -520,6 +497,7 @@ impl ViewportRenderer {
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, frame: &ViewportFrame) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame.bind_group, &[]);
+        pass.set_bind_group(stages::GROUP, &self.stages, &[]);
         pass.draw(0..6, 0..1);
     }
 }

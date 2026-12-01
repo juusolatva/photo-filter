@@ -1,14 +1,4 @@
-// Finishing parameters shared by the LUT (lut.wgsl) and vignette stages. Rows come
-// from filter-core::cpu_eval::BasicAdjustments::finish_rows; each group is all zero
-// when its stage is skipped. Includers declare, next to `curves`:
-//   @group(0) @binding(5) var<uniform> finish: FinishParams;
-struct FinishParams {
-    dmin: vec4<f32>,     // LUT: xyz domain min, w strength
-    dmax: vec4<f32>,     // LUT: xyz domain max, w active (0.0 or 1.0)
-    inv: vec4<f32>,      // LUT: xyz 1 / (dmax - dmin), w f32(N - 1)
-    vignette: vec4<f32>, // amount (0: inactive), ramp start, 1 / ramp width, roundness
-    crop: vec4<f32>,     // crop centre xy and 1 / half extent xy, normalized
-}
+// Vignette stage: FinishParams rows 3-4 (`finish`, declared in stages.wgsl).
 // Crop-relative vignette gain. Mirrors cpu_eval::vignette_gain expression for
 // expression (explicit sqrt and mixes rather than `length`/`mix`, whose
 // implementations may differ by adapter). `uv` is the pixel centre in normalized
