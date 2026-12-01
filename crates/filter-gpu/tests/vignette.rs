@@ -8,7 +8,7 @@ use filter_core::{
     histogram::Histogram,
     probe::ProbeSample,
 };
-use filter_gpu::{ExposureRenderer, GpuHistogram, GpuProbe, TiledExposure};
+use filter_gpu::{GpuHistogram, GpuProbe, TiledRenderer, ViewportRenderer};
 use half::f16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -107,7 +107,7 @@ fn half_float_tiles_match_cpu_and_are_identical_across_tile_sizes() {
     let image = image(67, 23);
     let frame = frame_of(&image);
     let width = image.width();
-    let renderer = TiledExposure::new(&device);
+    let renderer = TiledRenderer::new(&device);
     let lut = Arc::new(film_lut(17, UNIT));
     let cases: Vec<(String, BasicAdjustments)> = vec![
         ("dark".into(), vignette(-0.8, 0.2, 0.0, 0.6)),
@@ -145,7 +145,7 @@ fn inactive_vignette_is_bit_exact_with_default_on_tiles_and_f32() {
     // Amount 0 disables the stage whatever the other controls say.
     let off = vignette(0.0, 0.9, -1.0, 0.1);
     assert!(off.vignette().is_none());
-    let renderer = TiledExposure::new(&device);
+    let renderer = TiledRenderer::new(&device);
     let tiled_off = render_tiles(&renderer, &device, &queue, &image, 13, &off);
     let tiled_default = render_tiles(
         &renderer,
@@ -189,8 +189,8 @@ fn inactive_vignette_is_bit_exact_with_default_on_tiles_and_f32() {
 fn paint(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    renderer: &ExposureRenderer,
-    frames: &[filter_gpu::ExposureFrame],
+    renderer: &ViewportRenderer,
+    frames: &[filter_gpu::ViewportFrame],
     (w, h): (u32, u32),
 ) -> Vec<u8> {
     let output = device.create_texture(&wgpu::TextureDescriptor {
@@ -307,7 +307,7 @@ fn assert_close(
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
     let (device, queue) = gpu();
-    let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let (w, h) = (37u32, 23u32);
     let full = flat(w, h);
     renderer.set_viewport(&queue, [0.0, 0.0, w as f32, h as f32]);
@@ -317,12 +317,11 @@ fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
         vignette(0.8, 0.5, -0.5, 0.4),
         vignette(-1.0, 0.0, 1.0, 1.0),
     ] {
-        renderer.set_curves(&queue, &settings);
-        renderer.set_lut(&queue, &settings).unwrap();
+        renderer.set_adjustments(&queue, &settings).unwrap();
         let expected = |x, y| expected_8bit(&settings, &full, x, y);
 
         // Full-resolution texture.
-        let source = renderer.upload(&device, &queue, &full);
+        let source = renderer.upload(&device, &queue, &full).unwrap();
         let frame = renderer.frame_region_adjusted(&device, &source, &settings, whole);
         let direct = paint(&device, &queue, &renderer, &[frame], (w, h));
         assert_close(&direct, expected, (w, h), "full");
@@ -331,6 +330,7 @@ fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
         let proxy_image = flat(10, 6);
         let proxy = renderer
             .upload(&device, &queue, &proxy_image)
+            .unwrap()
             .with_source_size(w, h);
         let frame = renderer.frame_region_adjusted(&device, &proxy, &settings, whole);
         let proxied = paint(&device, &queue, &renderer, &[frame], (w, h));
@@ -385,8 +385,7 @@ fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
         }
         // Finishing params are shared per renderer: switch them off for the neutral draw.
         let neutral = BasicAdjustments::default();
-        renderer.set_curves(&queue, &neutral);
-        renderer.set_lut(&queue, &neutral).unwrap();
+        renderer.set_adjustments(&queue, &neutral).unwrap();
         let plain = renderer.frame_region_adjusted(&device, &source, &neutral, whole);
         assert_ne!(
             direct,
@@ -400,14 +399,13 @@ fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn viewport_compare_before_side_has_no_vignette() {
     let (device, queue) = gpu();
-    let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let (w, h) = (37u32, 23u32);
     let full = flat(w, h);
     renderer.set_viewport(&queue, [0.0, 0.0, w as f32, h as f32]);
     let settings = vignette(-1.0, 0.0, 0.0, 0.5);
-    renderer.set_curves(&queue, &settings);
-    renderer.set_lut(&queue, &settings).unwrap();
-    let source = renderer.upload(&device, &queue, &full);
+    renderer.set_adjustments(&queue, &settings).unwrap();
+    let source = renderer.upload(&device, &queue, &full).unwrap();
     let whole = [0.0, 0.0, 1.0, 1.0];
     let frame = renderer.frame_region_adjusted(&device, &source, &settings, whole);
     let neutral = BasicAdjustments::default();
@@ -458,12 +456,13 @@ fn collect_histogram(gpu: &mut GpuHistogram, device: &wgpu::Device) -> Histogram
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn histogram_with_vignette_matches_cpu_for_a_proxy_of_another_aspect() {
     let (device, queue) = gpu();
-    let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let proxy = image(67, 12);
     // The proxy is 67x12 but stands for a 4000x1500 source (aspect 2.67 vs 5.58).
     let frame = [4000.0, 1500.0];
     let source = renderer
         .upload(&device, &queue, &proxy)
+        .unwrap()
         .with_source_size(4000, 1500);
     let mut gpu = GpuHistogram::new(&device).unwrap();
     let mut generation = 0;

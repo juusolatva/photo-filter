@@ -14,6 +14,7 @@ use crate::preview::{PreviewCallback, RegionPreview, needs_regions};
 use crate::probe_ui::{ProbeUi, source_pixel};
 use crate::resize::ExportResize;
 use crate::view::{Placement, ViewInput, ViewState};
+use anyhow::Context as _;
 use eframe::egui;
 use filter_core::{
     ImageBuffer,
@@ -21,7 +22,7 @@ use filter_core::{
     edit::{EditState, ModelError},
     preset::Preset,
 };
-use filter_gpu::{ExposureFrame, ExposureRenderer, ExposureUpdates, SourceTexture};
+use filter_gpu::{FrameUpdates, SourceTexture, ViewportFrame, ViewportRenderer};
 use filter_io::DecodedImage;
 use std::{
     path::PathBuf,
@@ -60,10 +61,10 @@ struct ExportRequest {
 
 /// Viewport rendering state for the current proxy and full-resolution tiles.
 struct Preview {
-    renderer: Arc<ExposureRenderer>,
+    renderer: Arc<ViewportRenderer>,
     texture: Option<SourceTexture>,
-    frame: Option<ExposureFrame>,
-    updates: ExposureUpdates,
+    frame: Option<ViewportFrame>,
+    updates: FrameUpdates,
     regions: RegionPreview,
     proxy_scale: f32,
     /// Physical x left of which the original is shown; see `Compare`.
@@ -72,22 +73,24 @@ struct Preview {
     clipping: ClippingOverlay,
 }
 impl Preview {
-    /// Upload a new proxy and drop every frame/tile tied to the old image.
+    /// Upload a new proxy and drop every frame/tile tied to the old image. A
+    /// failed upload leaves the previous image in place.
     fn replace_source(
         &mut self,
         rs: &egui_wgpu::RenderState,
         source: &ImageBuffer,
         proxy: &ImageBuffer,
-    ) {
+    ) -> anyhow::Result<()> {
+        let texture = self
+            .renderer
+            .upload(&rs.device, &rs.queue, proxy)?
+            .with_source_size(source.width(), source.height());
         self.regions.reset();
         self.frame = None;
         self.proxy_scale = (proxy.width() as f32 / source.width() as f32)
             .min(proxy.height() as f32 / source.height() as f32);
-        self.texture = Some(
-            self.renderer
-                .upload(&rs.device, &rs.queue, proxy)
-                .with_source_size(source.width(), source.height()),
-        );
+        self.texture = Some(texture);
+        Ok(())
     }
 
     /// Paint the proxy, plus refined full-resolution tiles at high zoom.
@@ -232,6 +235,8 @@ pub struct PhotoApp {
     edit: EditState,
     /// Changes not yet settled into `history`, e.g. during a slider drag.
     edit_dirty: bool,
+    /// Input time of the latest recorded history step.
+    last_commit: f64,
     history: History,
     adjustments: Result<BasicAdjustments, ModelError>,
     presets: PresetUi,
@@ -260,11 +265,11 @@ pub struct PhotoApp {
     export_resize: ExportResize,
 }
 impl PhotoApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> anyhow::Result<Self> {
         let rs = cc
             .wgpu_render_state
             .as_ref()
-            .expect("wgpu renderer configured");
+            .context("The wgpu renderer is not available")?;
         Self::with_render_state(&cc.egui_ctx, rs, path)
     }
     /// Construct against an existing context and device; tests use a headless
@@ -273,8 +278,11 @@ impl PhotoApp {
         egui_ctx: &egui::Context,
         rs: &egui_wgpu::RenderState,
         path: Option<PathBuf>,
-    ) -> Self {
-        let renderer = Arc::new(ExposureRenderer::new(&rs.device, rs.target_format));
+    ) -> anyhow::Result<Self> {
+        let renderer = Arc::new(
+            ViewportRenderer::new(&rs.device, rs.target_format)
+                .context("Could not create the viewport renderer")?,
+        );
         let regions = RegionPreview::new(
             renderer.clone(),
             rs.device.clone(),
@@ -311,7 +319,7 @@ impl PhotoApp {
                 renderer,
                 texture: None,
                 frame: None,
-                updates: ExposureUpdates::new(&rs.device, &rs.queue),
+                updates: FrameUpdates::new(&rs.device, &rs.queue),
                 regions,
                 proxy_scale: 1.0,
                 before_until: 0.0,
@@ -329,6 +337,7 @@ impl PhotoApp {
             status: "Open a JPEG, PNG, WebP or TIFF to begin".into(),
             edit: EditState::default(),
             edit_dirty: false,
+            last_commit: f64::NEG_INFINITY,
             history: History::new(&EditState::default()),
             adjustments: Ok(BasicAdjustments::default()),
             presets: PresetUi::default(),
@@ -353,7 +362,7 @@ impl PhotoApp {
         if let Some(path) = path {
             app.open(path);
         }
-        app
+        Ok(app)
     }
     /// Edit replacement refreshes the immutable renderer snapshot.
     fn replace_edit(&mut self, edit: EditState) {
@@ -368,10 +377,21 @@ impl PhotoApp {
     }
     /// Record pending edit changes as one undo step once no pointer button or
     /// key is held, so a slider drag or a held arrow key settles as one step.
+    ///
+    /// A slider double-click reset amends the step its first click settled
+    /// moments earlier (within egui's double-click delay), so the reset undoes
+    /// in one step to the value before the clicks.
     fn settle_history(&mut self, ctx: &egui::Context) {
-        let gesture = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
+        let (gesture, now) =
+            ctx.input(|i| (i.pointer.any_down() || !i.keys_down.is_empty(), i.time));
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        let reset = crate::slider::take_reset(ctx);
         if self.edit_dirty && !gesture {
-            self.history.commit(&self.edit);
+            if reset && now - self.last_commit <= delay {
+                self.history.amend(&self.edit);
+            } else if self.history.commit(&self.edit) {
+                self.last_commit = now;
+            }
             self.edit_dirty = false;
         }
     }
@@ -389,6 +409,7 @@ impl PhotoApp {
             self.history.undo(&self.edit)
         };
         self.edit_dirty = false;
+        self.last_commit = f64::NEG_INFINITY;
         if let Some(edit) = edit {
             self.replace_edit(edit);
         }
@@ -629,7 +650,10 @@ impl PhotoApp {
         source: Arc<DecodedImage>,
         proxy: &ImageBuffer,
     ) {
-        self.preview.replace_source(rs, &source.buffer, proxy);
+        if let Err(error) = self.preview.replace_source(rs, &source.buffer, proxy) {
+            self.status = format!("Could not open {}: {error:#}", path.display());
+            return;
+        }
         self.histogram.reset();
         self.probe.reset();
         self.status = format!(
@@ -645,6 +669,7 @@ impl PhotoApp {
         self.lut_ui.reset();
         self.replace_edit(EditState::default());
         self.history = History::new(&self.edit);
+        self.last_commit = f64::NEG_INFINITY;
         self.edit_dirty = false;
         self.view = ViewState::default();
         self.eyedropper.reset();

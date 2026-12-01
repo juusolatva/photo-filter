@@ -1,5 +1,5 @@
 use super::{BasicAdjustments, GpuHistogram, Job};
-use crate::ExposureRenderer;
+use crate::ViewportRenderer;
 use filter_core::ImageBuffer;
 use half::f16;
 use std::time::{Duration, Instant};
@@ -23,12 +23,14 @@ fn failed_mapping_and_disconnected_callbacks_allow_retry_without_validation_erro
         eprintln!("Software GPU: {:?}", adapter.get_info());
         adapter.request_device(&Default::default()).await.unwrap()
     });
-    let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-    let source = renderer.upload(
-        &device,
-        &queue,
-        &ImageBuffer::new(1, 1, vec![[f16::ONE; 4]]).unwrap(),
-    );
+    let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let source = renderer
+        .upload(
+            &device,
+            &queue,
+            &ImageBuffer::new(1, 1, vec![[f16::ONE; 4]]).unwrap(),
+        )
+        .unwrap();
     let settings = BasicAdjustments::default();
     for disconnected in [false, true] {
         let mut gpu = GpuHistogram::new(&device).unwrap();

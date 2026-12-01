@@ -1,5 +1,5 @@
 //! Bounded, double-buffered asynchronous histogram readback on the caller's device.
-use crate::{SourceTexture, readback::Readback};
+use crate::{SourceTexture, readback::Readback, stages};
 use anyhow::{Result, ensure};
 use filter_core::{
     cpu_eval::{BASIC_ROWS, BasicAdjustments},
@@ -21,9 +21,11 @@ pub struct GpuHistogram {
     pipeline: wgpu::ComputePipeline,
     params: wgpu::Buffer,
     curves: wgpu::Buffer,
-    lut: crate::lut::LutGpu,
+    lut: crate::lut::FinishingGpu,
     counters: wgpu::Buffer,
+    pass_layout: wgpu::BindGroupLayout,
     bindings: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    stage_bindings: wgpu::BindGroup,
     readback: Readback<Job>,
 }
 impl GpuHistogram {
@@ -39,10 +41,21 @@ impl GpuHistogram {
             "Device limits cannot support the preview histogram"
         );
         super::ensure_curve_limits(device)?;
-        let shader = super::exposure_shader(device, include_str!("histogram.wgsl"));
+        let shader = super::pipeline_shader(device, include_str!("histogram.wgsl"));
+        let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("histogram pass bindings"),
+            entries: &[
+                stages::source_texture(0),
+                stages::uniform(1, wgpu::ShaderStages::COMPUTE, None),
+                stages::storage(2),
+            ],
+        });
+        let stage_layout = stages::layout(device);
+        let layout =
+            stages::pipeline_layout(device, "histogram layout", &pass_layout, &stage_layout);
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("edited preview histogram"),
-            layout: None,
+            layout: Some(&layout),
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
@@ -61,13 +74,25 @@ impl GpuHistogram {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let curves = super::curve_buffer(device, "histogram tone curves");
+        let lut = crate::lut::FinishingGpu::new(device, "histogram LUT")?;
+        let stage_bindings = stages::bind_group(
+            device,
+            &stage_layout,
+            "histogram stage bindings",
+            &curves,
+            lut.view(),
+            lut.params(),
+        );
         Ok(Self {
             pipeline,
             params,
-            curves: super::curve_buffer(device, "histogram tone curves"),
-            lut: crate::lut::LutGpu::new(device, "histogram LUT")?,
+            curves,
+            lut,
             counters,
+            pass_layout,
             bindings: None,
+            stage_bindings,
             readback: Readback::new(device, "Histogram", BYTES),
         })
     }
@@ -116,7 +141,7 @@ impl GpuHistogram {
             {
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("histogram source and counters"),
-                    layout: &self.pipeline.get_bind_group_layout(0),
+                    layout: &self.pass_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -129,18 +154,6 @@ impl GpuHistogram {
                         wgpu::BindGroupEntry {
                             binding: 2,
                             resource: self.counters.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.curves.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(self.lut.view()),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: self.lut.params().as_entire_binding(),
                         },
                     ],
                 });
@@ -160,6 +173,7 @@ impl GpuHistogram {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bindings.as_ref().unwrap().1, &[]);
+                pass.set_bind_group(stages::GROUP, &self.stage_bindings, &[]);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
             }
             encoder.copy_buffer_to_buffer(&self.counters, 0, readback, 0, BYTES);

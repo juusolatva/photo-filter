@@ -4,16 +4,11 @@
 struct HistogramParams { basic: BasicParams, frame: vec4<f32> }
 @group(0) @binding(1) var<uniform> params: HistogramParams;
 @group(0) @binding(2) var<storage, read_write> counters: array<atomic<u32>,1040>;
-@group(0) @binding(3) var<uniform> curves: ToneCurves;
-@group(0) @binding(4) var lut_tex: texture_3d<f32>;
-@group(0) @binding(5) var<uniform> finish: FinishParams;
 var<workgroup> local_counts: array<atomic<u32>,1040>;
 
 fn accumulate(pixel: vec4<f32>, uv: vec2<f32>) {
     if pixel.a <= 0.0 { atomicAdd(&local_counts[1033],1u); return; }
-    // Inspect exponent bits rather than relying on floating-point comparisons
-    // against NaN under adapter/compiler floating-point optimizations.
-    if any((bitcast<vec4<u32>>(pixel) & vec4(0x7f800000u)) == vec4(0x7f800000u)) {
+    if any_nonfinite4(pixel) {
         atomicAdd(&local_counts[1034],1u); return;
     }
     let working = apply_basic(vec4(pixel.rgb / max(pixel.a,0.000001),pixel.a),params.basic,uv,params.frame.xy).rgb;

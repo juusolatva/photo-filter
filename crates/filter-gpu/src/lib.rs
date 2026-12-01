@@ -10,10 +10,11 @@ mod histogram;
 mod lut;
 mod probe;
 mod readback;
+mod stages;
 pub use probe::GpuProbe;
 mod tiled;
 pub use histogram::GpuHistogram;
-pub use tiled::{PendingTile, Tile, TilePlan, TiledExposure};
+pub use tiled::{PendingTile, Tile, TilePlan, TiledRenderer};
 
 /// A `ToneCurves` uniform buffer. Its contents are only read while the
 /// adjustment parameters flag active curves, so it may start zeroed.
@@ -40,29 +41,41 @@ fn ensure_curve_limits(device: &wgpu::Device) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn exposure_shader(device: &wgpu::Device, body: &str) -> wgpu::ShaderModule {
+/// WGSL of the shared pointwise stages (`apply_basic` and the output helpers).
+/// A shader that appends an entry point must bind the shared stage resources
+/// (curve tables, LUT texture, Finishing params) at `@group(1)` as declared at
+/// the top, and keep its own resources in `@group(0)`.
+pub const PIPELINE_WGSL: &str = concat!(
+    include_str!("stages.wgsl"),
+    "\n",
+    include_str!("working.wgsl"),
+    "\n",
+    include_str!("lut.wgsl"),
+    "\n",
+    include_str!("vignette.wgsl"),
+    "\n",
+    include_str!("output.wgsl"),
+    "\n",
+);
+
+fn pipeline_shader(device: &wgpu::Device, body: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("exposure shader"),
-        source: wgpu::ShaderSource::Wgsl(
-            format!(
-                "{}\n{}\n{}\n{}\n{body}",
-                include_str!("working.wgsl"),
-                include_str!("lut.wgsl"),
-                include_str!("vignette.wgsl"),
-                include_str!("output.wgsl")
-            )
-            .into(),
-        ),
+        label: Some("pipeline shader"),
+        source: wgpu::ShaderSource::Wgsl(format!("{PIPELINE_WGSL}{body}").into()),
     })
 }
 
-pub struct ExposureRenderer {
+/// Draws the full pointwise pipeline (basic adjustments, curves, color, LUT and
+/// vignette) into a viewport render pass on the caller's device.
+pub struct ViewportRenderer {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     target_is_srgb: bool,
     viewport: wgpu::Buffer,
     curves: wgpu::Buffer,
-    lut: lut::LutGpu,
+    finishing: lut::FinishingGpu,
+    /// The shared stage group over `curves` and `finishing`, bound for every frame.
+    stages: wgpu::BindGroup,
 }
 pub struct SourceTexture {
     view: wgpu::TextureView,
@@ -98,7 +111,7 @@ impl SourceTexture {
     }
 }
 #[derive(Clone)]
-pub struct ExposureFrame {
+pub struct ViewportFrame {
     pub bind_group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
     placement: Placement,
@@ -109,13 +122,13 @@ type FrameRows = [[f32; 4]; BASIC_ROWS + 5];
 
 /// Reusable staging memory for a viewport's many small uniform updates.
 /// Flush after updating all frames and before submitting their paint pass.
-pub struct ExposureUpdates {
+pub struct FrameUpdates {
     device: wgpu::Device,
     queue: wgpu::Queue,
     staging: wgpu::util::StagingBelt,
     encoder: Option<wgpu::CommandEncoder>,
 }
-impl ExposureUpdates {
+impl FrameUpdates {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self {
             device: device.clone(),
@@ -151,10 +164,14 @@ impl ExposureUpdates {
         }
     }
 }
-impl ExposureRenderer {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+impl ViewportRenderer {
+    /// Fails if the device limits cannot hold the tone curve tables or the
+    /// fixed 65^3 LUT texture.
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> anyhow::Result<Self> {
+        ensure_curve_limits(device)?;
+        let finishing = lut::FinishingGpu::new(device, "viewport LUT")?;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("exposure bindings"),
+            label: Some("viewport bindings"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -186,46 +203,14 @@ impl ExposureRenderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(curve::UNIFORM_BYTES as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(lut::PARAM_BYTES),
-                    },
-                    count: None,
-                },
             ],
         });
-        let shader = exposure_shader(device, include_str!("exposure.wgsl"));
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("exposure layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let stage_layout = stages::layout(device);
+        let shader = pipeline_shader(device, include_str!("viewport.wgsl"));
+        let pipeline_layout =
+            stages::pipeline_layout(device, "viewport layout", &layout, &stage_layout);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("exposure viewport"),
+            label: Some("viewport pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -255,16 +240,24 @@ impl ExposureRenderer {
             contents: bytemuck::cast_slice(&[0.0_f32, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        Self {
+        let curves = curve_buffer(device, "viewport tone curves");
+        let stages = stages::bind_group(
+            device,
+            &stage_layout,
+            "viewport stage bindings",
+            &curves,
+            finishing.view(),
+            finishing.params(),
+        );
+        Ok(Self {
             pipeline,
             layout,
             target_is_srgb: format.is_srgb(),
             viewport,
-            curves: curve_buffer(device, "viewport tone curves"),
-            // Every wgpu limit tier allows 3D textures of at least 256 cells.
-            lut: lut::LutGpu::new(device, "viewport LUT")
-                .expect("device supports the fixed 65^3 LUT texture"),
-        }
+            curves,
+            finishing,
+            stages,
+        })
     }
     /// Set physical viewport origin/size before painting. All frames from this
     /// renderer share these bounds; use one renderer per simultaneous viewport.
@@ -301,34 +294,32 @@ impl ExposureRenderer {
             ]),
         );
     }
-    /// Tone curves for all frames of this renderer, like [`Self::set_viewport`].
-    /// Call before painting frames whose adjustments have active curves; frame
-    /// creation and [`Self::update_frame`] do not upload them. Identity curves
-    /// need no call: frames then skip the curve stage.
-    pub fn set_curves(&self, queue: &wgpu::Queue, adjustments: &BasicAdjustments) {
-        write_curves(queue, &self.curves, adjustments);
-    }
-    /// Finishing LUT for all frames of this renderer, like [`Self::set_curves`].
-    /// Always call it beside `set_curves`: it writes the 80-byte Finishing params (which
-    /// switch the stage off when no LUT is active) and uploads the lattice only when
-    /// it changed. Never blocks. An error leaves the stage off.
-    pub fn set_lut(
+    /// Shared stage data for all frames of this renderer, like
+    /// [`Self::set_viewport`]: the tone curve tables, the Finishing params (LUT
+    /// and vignette) and the LUT lattice. Call before painting whenever the
+    /// adjustments may have changed; frame creation and [`Self::update_frame`]
+    /// write only per-frame rows. The lattice uploads only when it changed.
+    /// Never blocks. An error (a lattice beyond the device 3D texture limit)
+    /// leaves the LUT stage off; the other stages are still written.
+    pub fn set_adjustments(
         &self,
         queue: &wgpu::Queue,
         adjustments: &BasicAdjustments,
     ) -> anyhow::Result<()> {
-        self.lut.set(queue, adjustments)
+        write_curves(queue, &self.curves, adjustments);
+        self.finishing.set(queue, adjustments)
     }
     /// Lattice uploads performed so far (diagnostics and tests).
     pub fn lut_uploads(&self) -> u64 {
-        self.lut.uploads()
+        self.finishing.uploads()
     }
+    /// Upload a whole image; see [`Self::upload_region`].
     pub fn upload(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         image: &ImageBuffer,
-    ) -> SourceTexture {
+    ) -> anyhow::Result<SourceTexture> {
         self.upload_region(
             device,
             queue,
@@ -340,7 +331,6 @@ impl ExposureRenderer {
                 height: image.height(),
             },
         )
-        .expect("valid viewport texture")
     }
     /// Upload a bounded source region, premultiplying before bilinear sampling.
     /// Callers can include a one-pixel border for seamless adjacent tiles.
@@ -422,32 +412,6 @@ impl ExposureRenderer {
             },
         })
     }
-    /// Exposure-only viewport, with the same [-5, 5] EV contract as EditState.
-    ///
-    /// # Panics
-    /// Panics if EV is non-finite or outside [-5, 5]. Use a validated
-    /// BasicAdjustments snapshot with frame_region_adjusted for fallible inputs.
-    pub fn frame(&self, device: &wgpu::Device, source: &SourceTexture, ev: f32) -> ExposureFrame {
-        self.frame_region(device, source, ev, [0.0, 0.0, 1.0, 1.0])
-    }
-    /// UV origin and extent for the visible part of a panned/zoomed image.
-    ///
-    /// # Panics
-    /// Panics if EV is non-finite or outside [-5, 5].
-    pub fn frame_region(
-        &self,
-        device: &wgpu::Device,
-        source: &SourceTexture,
-        ev: f32,
-        uv: [f32; 4],
-    ) -> ExposureFrame {
-        self.frame_region_adjusted(
-            device,
-            source,
-            &BasicAdjustments::exposure(ev).expect("valid exposure"),
-            uv,
-        )
-    }
     /// Render a validated basic-adjustment snapshot over a UV region.
     pub fn frame_region_adjusted(
         &self,
@@ -455,7 +419,7 @@ impl ExposureRenderer {
         source: &SourceTexture,
         adjustments: &BasicAdjustments,
         uv: [f32; 4],
-    ) -> ExposureFrame {
+    ) -> ViewportFrame {
         self.frame_region_placed(device, source, adjustments, uv, [0.0, 0.0, 1.0, 1.0])
     }
     /// Draw into a normalized subrectangle of the viewport (top-left origin).
@@ -467,15 +431,15 @@ impl ExposureRenderer {
         adjustments: &BasicAdjustments,
         uv: [f32; 4],
         rect: [f32; 4],
-    ) -> ExposureFrame {
+    ) -> ViewportFrame {
         let params = self.frame_params(source.placement, adjustments, uv, rect);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("exposure parameters"),
+            label: Some("viewport frame parameters"),
             contents: bytemuck::cast_slice(&params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("exposure frame"),
+            label: Some("viewport frame"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -490,21 +454,9 @@ impl ExposureRenderer {
                     binding: 2,
                     resource: uniform.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.curves.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(self.lut.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.lut.params().as_entire_binding(),
-                },
             ],
         });
-        ExposureFrame {
+        ViewportFrame {
             bind_group,
             uniform,
             placement: source.placement,
@@ -515,8 +467,8 @@ impl ExposureRenderer {
     /// for separate draws in a submission, rather than updating one frame per draw.
     pub fn update_frame(
         &self,
-        updates: &mut ExposureUpdates,
-        frame: &ExposureFrame,
+        updates: &mut FrameUpdates,
+        frame: &ViewportFrame,
         adjustments: &BasicAdjustments,
         uv: [f32; 4],
         rect: [f32; 4],
@@ -542,9 +494,10 @@ impl ExposureRenderer {
         params[BASIC_ROWS + 4] = [placement.frame[0], placement.frame[1], 0.0, 0.0];
         params
     }
-    pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, frame: &ExposureFrame) {
+    pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, frame: &ViewportFrame) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame.bind_group, &[]);
+        pass.set_bind_group(stages::GROUP, &self.stages, &[]);
         pass.draw(0..6, 0..1);
     }
 }

@@ -1,7 +1,7 @@
 use crate::resize::{ExportResize, ResizeBands};
 use anyhow::{Context, Result, ensure};
 use filter_core::cpu_eval::BasicAdjustments;
-use filter_gpu::{TilePlan, TiledExposure};
+use filter_gpu::{TilePlan, TiledRenderer};
 use filter_io::{
     DecodedImage, JpegOptions, PngBitDepth, PngOptions, TiffBitDepth, TiffOptions, WebPOptions,
 };
@@ -188,7 +188,7 @@ fn export_image(
     resize: ExportResize,
 ) -> Result<()> {
     let dimensions = resize.dimensions(source.width(), source.height())?;
-    let renderer = TiledExposure::new(device);
+    let renderer = TiledRenderer::new(device);
     let mut tiles = plan.tiles().peekable();
     let bands = std::iter::from_fn(|| {
         let first = *tiles.peek()?;

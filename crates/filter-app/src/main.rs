@@ -80,6 +80,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Photo Filter Studio",
         options,
-        Box::new(move |cc| Ok(Box::new(app::PhotoApp::new(cc, path)))),
+        Box::new(move |cc| Ok(Box::new(app::PhotoApp::new(cc, path)?))),
     )
 }

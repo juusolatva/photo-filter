@@ -8,15 +8,31 @@ use eframe::egui;
 /// triple-click, so that counts too. The response also covers the value box, and
 /// double-clicking its text while typing a number must not reset the value under
 /// the edit, so nothing fires while a text edit has focus. Disabled sliders do not
-/// reset.
+/// reset. A detected double-click is noted for [`take_reset`].
 pub fn double_clicked(ui: &egui::Ui, response: &egui::Response) -> bool {
     let primary = egui::PointerButton::Primary;
-    response.enabled()
+    let clicked = response.enabled()
         && response.contains_pointer()
         && !ui.ctx().text_edit_focused()
         && ui.input(|i| {
             i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary)
-        })
+        });
+    if clicked {
+        ui.ctx().data_mut(|d| d.insert_temp(reset_id(), true));
+    }
+    clicked
+}
+
+/// Whether a slider was double-clicked since the last call. egui moves a slider
+/// to the first click, which settles as its own undo step before the reset; the
+/// app uses this to fold that step into the reset.
+pub fn take_reset(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(reset_id()))
+        .unwrap_or(false)
+}
+
+fn reset_id() -> egui::Id {
+    egui::Id::unique("slider-double-click-reset")
 }
 
 /// Typed percent (an optional trailing `%` is accepted) back to a fraction,

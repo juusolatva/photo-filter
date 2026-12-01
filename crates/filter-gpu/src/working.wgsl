@@ -1,8 +1,7 @@
 // Canonical v1 basic pointwise stages, then the Finishing LUT stage (lut.wgsl). Keep cpu_eval's reference in parity tests.
 // Straight linear Rec.2020; no working-space clipping; alpha is unchanged.
 // BasicParams is unchanged by the Finishing stages: apply_basic wraps apply_adjust and
-// reads the per-shader `lut_tex` / `finish` globals (bindings 4 and 5) declared next
-// to `curves`; see lut.wgsl and vignette.wgsl.
+// reads the shared `curves`, `lut_tex` and `finish` globals declared in stages.wgsl.
 // tone1.w flags active curves; color.z/color.w flag any perceptual/tone control.
 // flags.x/y/z flag an active HSL mixer / active grading / any active color stage and
 // flags.w is the grading pivot. The 16 rows are 256 bytes, matching
@@ -16,10 +15,6 @@ struct BasicParams {
     hsl_u: array<vec4<f32>, 2>, hsl_sat: array<vec4<f32>, 2>, hsl_light: array<vec4<f32>, 2>,
     grade: array<vec4<f32>, 3>, flags: vec4<f32>,
 }
-// filter-core::curve::CurveLut rows: per-channel (master, red, green, blue)
-// slopes below 0 and above 1, then 1024 samples over encoded [0, 1]. Every
-// shader including this file binds a `curves: ToneCurves` uniform.
-struct ToneCurves { lower: vec4<f32>, upper: vec4<f32>, samples: array<vec4<f32>, 1024> }
 // Signed cube root. `pow` is only a few ulps accurate and its error is
 // adapter-dependent, which the HSL hue weights and chroma gate amplify, so one
 // Newton step (in the overflow-safe form r - (r - a/r^2)/3) brings the result to

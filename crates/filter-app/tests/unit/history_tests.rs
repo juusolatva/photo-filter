@@ -211,3 +211,20 @@ fn distinct_luts_count_separately_and_release_with_their_steps() {
     dropped.finishing.lut = make_lut(59);
     assert_eq!(history.retained().2, bytes - dropped.estimated_bytes());
 }
+
+#[test]
+fn amend_rewrites_the_latest_step_and_drops_it_when_it_becomes_a_no_op() {
+    let mut history = History::new(&exposure(0.4));
+    // A first click moves the value; the double-click reset amends that step.
+    assert!(history.commit(&exposure(0.7)));
+    assert!(history.amend(&exposure(0.0)));
+    assert_eq!(history.retained().0, 1);
+    assert_eq!(history.undo(&exposure(0.0)), Some(exposure(0.4)));
+    assert_eq!(history.undo(&exposure(0.4)), None);
+    // Amending back to the previous edit leaves no step at all.
+    let mut history = History::new(&exposure(0.0));
+    history.commit(&exposure(0.7));
+    assert!(history.amend(&exposure(0.0)));
+    assert!(!history.can_undo());
+    assert!(!history.amend(&exposure(0.0)), "unchanged amend is a no-op");
+}

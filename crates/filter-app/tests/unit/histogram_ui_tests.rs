@@ -83,7 +83,7 @@ fn unsupported_edits_clear_display_and_failures_can_retry_same_source() {
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn histogram_ui_coalesces_edits_and_refreshes_the_reserved_panel() {
     use filter_core::ImageBuffer;
-    use filter_gpu::ExposureRenderer;
+    use filter_gpu::ViewportRenderer;
     use half::f16;
     use std::time::{Duration, Instant};
     pollster::block_on(async {
@@ -101,7 +101,7 @@ fn histogram_ui_coalesces_edits_and_refreshes_the_reserved_panel() {
             .expect("software adapter required");
         eprintln!("Software GPU: {:?}", adapter.get_info());
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-        let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
         let image = ImageBuffer::new(
             3,
             2,
@@ -116,7 +116,7 @@ fn histogram_ui_coalesces_edits_and_refreshes_the_reserved_panel() {
             ],
         )
         .unwrap();
-        let source = renderer.upload(&device, &queue, &image);
+        let source = renderer.upload(&device, &queue, &image).unwrap();
         let mut histogram = HistogramUi::new(&device);
         let neutral = BasicAdjustments::default();
         let bright = BasicAdjustments::exposure(1.0).unwrap();

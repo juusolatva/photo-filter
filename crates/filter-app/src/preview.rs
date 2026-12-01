@@ -1,13 +1,13 @@
 use crate::clipping::ClippingOverlay;
 use eframe::egui;
 use filter_core::cpu_eval::BasicAdjustments;
-use filter_gpu::{ExposureFrame, ExposureRenderer, ExposureUpdates, SourceTexture, Tile};
+use filter_gpu::{FrameUpdates, SourceTexture, Tile, ViewportFrame, ViewportRenderer};
 use filter_io::DecodedImage;
 use std::sync::{Arc, mpsc};
 
 pub struct PreviewCallback {
-    pub renderer: Arc<ExposureRenderer>,
-    pub frames: Vec<ExposureFrame>,
+    pub renderer: Arc<ViewportRenderer>,
+    pub frames: Vec<ViewportFrame>,
     pub viewport: egui::Rect,
     /// Physical x left of which the original is shown; see `Compare`.
     pub before_until: f32,
@@ -46,10 +46,9 @@ impl egui_wgpu::CallbackTrait for PreviewCallback {
         self.renderer.set_before_until(queue, self.before_until);
         self.renderer
             .set_clipping_overlay(queue, self.clipping.shadows, self.clipping.highlights);
-        self.renderer.set_curves(queue, &self.adjustments);
         // Fails only for a lattice beyond the device 3D texture limit, which the
         // fixed 65^3 texture rules out; the LUT stage is then switched off.
-        if let Err(error) = self.renderer.set_lut(queue, &self.adjustments) {
+        if let Err(error) = self.renderer.set_adjustments(queue, &self.adjustments) {
             eprintln!("Could not upload the LUT: {error:#}");
         }
         Vec::new()
@@ -101,7 +100,7 @@ struct Request {
 struct CachedTile {
     tile: Tile,
     texture: SourceTexture,
-    frame: Option<ExposureFrame>,
+    frame: Option<ViewportFrame>,
     used: u64,
 }
 type TileResult = (u64, Tile, Result<SourceTexture, String>);
@@ -136,7 +135,7 @@ impl RegionPreview {
 
 impl RegionPreview {
     pub fn new(
-        renderer: Arc<ExposureRenderer>,
+        renderer: Arc<ViewportRenderer>,
         device: wgpu::Device,
         queue: wgpu::Queue,
         ctx: egui::Context,
@@ -182,13 +181,13 @@ impl RegionPreview {
 
     pub fn frames(
         &mut self,
-        renderer: &ExposureRenderer,
+        renderer: &ViewportRenderer,
         device: &wgpu::Device,
-        updates: &mut ExposureUpdates,
+        updates: &mut FrameUpdates,
         source: &Arc<DecodedImage>,
         visible: egui::Rect,
         adjustments: &BasicAdjustments,
-    ) -> Vec<ExposureFrame> {
+    ) -> Vec<ViewportFrame> {
         self.clock += 1;
         loop {
             let (generation, tile, result) = match self.results.try_recv() {

@@ -95,7 +95,7 @@ pub(crate) fn write_params(queue: &wgpu::Queue, buffer: &wgpu::Buffer, rows: &Fi
 /// Fixed-capacity (65^3) texture and params for a long-lived consumer. Bind
 /// groups hold the view for the consumer's lifetime, so they never go stale: a
 /// smaller LUT uploads into the sub-extent and `textureLoad` never leaves it.
-pub(crate) struct LutGpu {
+pub(crate) struct FinishingGpu {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     params: wgpu::Buffer,
@@ -103,7 +103,7 @@ pub(crate) struct LutGpu {
     uploads: AtomicU64,
     max_dimension: u32,
 }
-impl LutGpu {
+impl FinishingGpu {
     pub(crate) fn new(device: &wgpu::Device, label: &str) -> Result<Self> {
         ensure_lut_limits(device)?;
         let texture = lut_texture(device, label, LUT_MAX_SIZE as u32);

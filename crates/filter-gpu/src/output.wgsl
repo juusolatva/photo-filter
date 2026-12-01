@@ -11,6 +11,9 @@ fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
 fn any_nonfinite3(v: vec3<f32>) -> bool {
     return any((bitcast<vec3<u32>>(v) & vec3(0x7f800000u)) == vec3(0x7f800000u));
 }
+fn any_nonfinite4(v: vec4<f32>) -> bool {
+    return any((bitcast<vec4<u32>>(v) & vec4(0x7f800000u)) == vec4(0x7f800000u));
+}
 // Exact-endpoint clipping tests of the histogram summary. Pass finite clamped
 // output-transform values. The viewport overlay uses display-step margins instead.
 fn shadow_clipped(rgb: vec3<f32>) -> bool { return any(rgb <= vec3(0.0)); }
