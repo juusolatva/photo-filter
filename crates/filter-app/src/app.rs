@@ -232,6 +232,8 @@ pub struct PhotoApp {
     edit: EditState,
     /// Changes not yet settled into `history`, e.g. during a slider drag.
     edit_dirty: bool,
+    /// Input time of the latest recorded history step.
+    last_commit: f64,
     history: History,
     adjustments: Result<BasicAdjustments, ModelError>,
     presets: PresetUi,
@@ -329,6 +331,7 @@ impl PhotoApp {
             status: "Open a JPEG, PNG, WebP or TIFF to begin".into(),
             edit: EditState::default(),
             edit_dirty: false,
+            last_commit: f64::NEG_INFINITY,
             history: History::new(&EditState::default()),
             adjustments: Ok(BasicAdjustments::default()),
             presets: PresetUi::default(),
@@ -368,10 +371,21 @@ impl PhotoApp {
     }
     /// Record pending edit changes as one undo step once no pointer button or
     /// key is held, so a slider drag or a held arrow key settles as one step.
+    ///
+    /// A slider double-click reset amends the step its first click settled
+    /// moments earlier (within egui's double-click delay), so the reset undoes
+    /// in one step to the value before the clicks.
     fn settle_history(&mut self, ctx: &egui::Context) {
-        let gesture = ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
+        let (gesture, now) =
+            ctx.input(|i| (i.pointer.any_down() || !i.keys_down.is_empty(), i.time));
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        let reset = crate::slider::take_reset(ctx);
         if self.edit_dirty && !gesture {
-            self.history.commit(&self.edit);
+            if reset && now - self.last_commit <= delay {
+                self.history.amend(&self.edit);
+            } else if self.history.commit(&self.edit) {
+                self.last_commit = now;
+            }
             self.edit_dirty = false;
         }
     }
@@ -389,6 +403,7 @@ impl PhotoApp {
             self.history.undo(&self.edit)
         };
         self.edit_dirty = false;
+        self.last_commit = f64::NEG_INFINITY;
         if let Some(edit) = edit {
             self.replace_edit(edit);
         }
@@ -645,6 +660,7 @@ impl PhotoApp {
         self.lut_ui.reset();
         self.replace_edit(EditState::default());
         self.history = History::new(&self.edit);
+        self.last_commit = f64::NEG_INFINITY;
         self.edit_dirty = false;
         self.view = ViewState::default();
         self.eyedropper.reset();

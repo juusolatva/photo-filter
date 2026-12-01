@@ -1079,6 +1079,22 @@ fn double_click_resets_basic_sliders_only_when_enabled() {
     window.click_at(on_slider, egui::PointerButton::Primary);
     window.frame();
     assert_eq!(window.app.edit.tone.contrast, 0.0);
+    // One undo step: back to the value before the clicks, not the first click's.
+    window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(window.app.edit.tone.contrast, 0.4);
+
+    // A single click well after an earlier step still records its own step.
+    for _ in 0..30 {
+        window.frame();
+    }
+    window.click_at(on_slider, egui::PointerButton::Primary);
+    for _ in 0..30 {
+        window.frame();
+    }
+    let clicked = window.app.edit.tone.contrast;
+    assert_ne!(clicked, 0.4, "the click moved the slider");
+    window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(window.app.edit.tone.contrast, 0.4);
 }
 
 #[test]
@@ -1168,10 +1184,15 @@ fn vignette_drags_and_resets_are_single_undo_steps() {
     window.click_at(on_slider, egui::PointerButton::Primary);
     window.frame();
     assert_eq!(window.app.edit.finishing.vignette_amount, 0.0);
-    // egui moves the slider to the first click, which settles as its own step;
-    // the reset is the next one.
+    // egui moves the slider to the first click, but the reset folds that step
+    // in: one undo returns to the value before the clicks.
     window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
-    assert_ne!(window.app.edit.finishing.vignette_amount, 0.0);
+    assert_eq!(window.app.edit.finishing.vignette_amount, dragged);
+    window.shortcut(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    assert_eq!(window.app.edit.finishing.vignette_amount, 0.0);
     window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
     assert_eq!(window.app.edit.finishing.vignette_amount, dragged);
 

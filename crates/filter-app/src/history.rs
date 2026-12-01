@@ -76,6 +76,20 @@ impl History {
         self.trim();
         true
     }
+    /// Replace the settled edit with `current` without recording a new step, so
+    /// the latest step now leads to `current`. If that leaves the latest step a
+    /// no-op (`current` equals the edit before it), the step is dropped.
+    /// Returns whether the settled edit changed.
+    pub fn amend(&mut self, current: &EditState) -> bool {
+        if *current == self.settled.edit {
+            return false;
+        }
+        self.settled = Step::new(current.clone());
+        if let Some(step) = self.undo.pop_back_if(|step| step.edit == *current) {
+            self.release(&step);
+        }
+        true
+    }
     /// Settle any unrecorded change, then return the previous edit.
     pub fn undo(&mut self, current: &EditState) -> Option<EditState> {
         self.commit(current);
