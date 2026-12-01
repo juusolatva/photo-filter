@@ -155,6 +155,25 @@ impl Preview {
     }
 }
 
+/// A basic adjustment slider (neutral at 0); double-click resets it. Typed values
+/// apply once on Enter or focus loss, as one undo step.
+fn basic_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    label: &str,
+) -> bool {
+    let response = ui.add(
+        egui::Slider::new(value, range)
+            .text(label)
+            .update_while_editing(false),
+    );
+    let reset = crate::slider::double_clicked(ui, &response) && *value != 0.0;
+    if reset {
+        *value = 0.0;
+    }
+    response.changed() || reset
+}
 /// Reserve fixed-height panel space for a readout painted later in the frame.
 fn reserve(ui: &mut egui::Ui, height: f32) -> egui::Rect {
     ui.allocate_exact_size(
@@ -408,7 +427,8 @@ impl PhotoApp {
             ctx.request_repaint();
         });
     }
-    fn load_lut(&mut self, ctx: &egui::Context) {
+    /// Load a `.cube` LUT from `path`, or from a file dialog when `None`.
+    fn load_lut(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
         if self.dialog_open || self.loading || self.source.is_none() {
             self.lut_ui.status = "Finish the current file operation before loading a LUT.".into();
             return;
@@ -419,20 +439,22 @@ impl PhotoApp {
         let ctx = ctx.clone();
         self.lut_ui.loading();
         std::thread::spawn(move || {
-            let result = rfd::FileDialog::new()
-                .add_filter("Cube LUT", &["cube"])
-                .pick_file()
-                .map(|path| {
-                    filter_io::lut::read_cube(&path)
-                        .map(|lut| {
-                            let file_name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            Box::new(LoadedLut { lut, file_name })
-                        })
-                        .map_err(|e| format!("{e:#}"))
-                });
+            let path = path.or_else(|| {
+                rfd::FileDialog::new()
+                    .add_filter("Cube LUT", &["cube"])
+                    .pick_file()
+            });
+            let result = path.map(|path| {
+                filter_io::lut::read_cube(&path)
+                    .map(|lut| {
+                        let file_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        Box::new(LoadedLut { lut, file_name })
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            });
             let _ = tx.send(DialogResult::LutLoad { generation, result });
             ctx.request_repaint();
         });
@@ -627,7 +649,8 @@ impl PhotoApp {
         self.view = ViewState::default();
         self.eyedropper.reset();
     }
-    /// Dropped presets load; any other dropped file opens as an image.
+    /// Dropped presets and `.cube` LUTs load; any other dropped file opens as an
+    /// image.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if let Some(path) = ctx.input(|i| {
             i.raw
@@ -636,13 +659,13 @@ impl PhotoApp {
                 .map(|f| f.path().to_path_buf())
                 .next()
         }) {
-            if path
+            let extension = path
                 .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-            {
-                self.load_preset(ctx, Some(path));
-            } else {
-                self.open(path);
+                .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+            match extension.as_deref() {
+                Some("json") => self.load_preset(ctx, Some(path)),
+                Some("cube") => self.load_lut(ctx, Some(path)),
+                _ => self.open(path),
             }
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
@@ -792,14 +815,12 @@ impl PhotoApp {
         ui.heading("Basic adjustments");
         let mut changed = false;
         ui.add_enabled_ui(self.source.is_some(), |ui| {
-            // Typed values apply once on Enter or focus loss, as one undo step.
-            changed |= ui
-                .add(
-                    egui::Slider::new(&mut self.edit.calibration.exposure, -5.0..=5.0)
-                        .text("Exposure EV")
-                        .update_while_editing(false),
-                )
-                .changed();
+            changed |= basic_slider(
+                ui,
+                &mut self.edit.calibration.exposure,
+                -5.0..=5.0,
+                "Exposure EV",
+            );
             self.eyedropper.show(ui);
             for (label, value) in [
                 ("Temperature", &mut self.edit.calibration.temperature),
@@ -813,13 +834,7 @@ impl PhotoApp {
                 ("Vibrance", &mut self.edit.color.scalars.vibrance),
                 ("Saturation", &mut self.edit.color.scalars.saturation),
             ] {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(value, -1.0..=1.0)
-                            .text(label)
-                            .update_while_editing(false),
-                    )
-                    .changed();
+                changed |= basic_slider(ui, value, -1.0..=1.0, label);
             }
             if ui.button("Reset adjustments").clicked() {
                 self.edit.reset_basic();
@@ -876,7 +891,7 @@ impl PhotoApp {
             self.edit_changed();
         }
         if actions.load {
-            self.load_lut(ctx);
+            self.load_lut(ctx, None);
         }
     }
     fn vignette_controls(&mut self, ui: &mut egui::Ui) {

@@ -7,6 +7,7 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, ToneReprCurve, TransformOptio
 use std::path::Path;
 
 mod export;
+pub mod file;
 pub mod lut;
 pub mod preset;
 pub use export::{
@@ -29,7 +30,7 @@ const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PIXELS: u64 = (2 * 1024 * 1024 * 1024 - 2 * MAX_METADATA_BYTES as u64) / 48;
 
 pub fn decode(path: &Path) -> Result<DecodedImage> {
-    let file = std::fs::File::open(path)?;
+    let file = file::open_regular(path, "image")?;
     ensure!(
         file.metadata()?.len() <= MAX_FILE_BYTES,
         "Input file exceeds the initial 512 MiB limit"

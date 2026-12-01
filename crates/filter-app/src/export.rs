@@ -302,53 +302,7 @@ fn publish_export(
 ) -> Result<()> {
     // A cancelled or failed render never replaces an existing destination.
     ensure!(!cancel.load(Ordering::Relaxed), "Export cancelled");
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".photo-filter-");
-    #[cfg(unix)]
-    let existing_mode = {
-        use std::os::unix::fs::PermissionsExt;
-        let existing_mode = match std::fs::metadata(path) {
-            Ok(metadata) => Some(metadata.permissions().mode() & 0o777),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("Could not inspect export destination"),
-        };
-        // Keep replacements private while writing; restore their original bits
-        // only once complete. New files use normal creation/umask defaults.
-        builder.permissions(std::fs::Permissions::from_mode(
-            if existing_mode.is_some() {
-                0o600
-            } else {
-                0o666
-            },
-        ));
-        existing_mode
-    };
-    let mut temporary = builder
-        .tempfile_in(parent)
-        .context("Could not create export temporary file")?;
-    write(temporary.as_file_mut())?;
-    #[cfg(unix)]
-    if let Some(mode) = existing_mode {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))
-            .context("Could not preserve destination permissions")?;
-    }
-    temporary
-        .as_file()
-        .sync_all()
-        .context("Could not flush export file")?;
-    ensure!(!cancel.load(Ordering::Relaxed), "Export cancelled");
-    temporary
-        .persist(path)
-        .map_err(|e| e.error)
-        .context("Could not replace export destination")?;
-    Ok(())
+    filter_io::file::publish(path, "export", || cancel.load(Ordering::Relaxed), write)
 }
 
 struct CancelWriter<'a, W> {

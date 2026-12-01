@@ -73,7 +73,8 @@ during encoding. WebP's encoder compresses the full frame into an internal buffe
 before its first output write; cancellation during that pass waits for compression
 to finish, then prevents publication. Failed/cancelled work leaves the destination intact and removes the
 temporary file. New files use normal creation permissions; replacements preserve existing
-Unix permission bits.
+Unix permission bits. Exporting to a symbolic link replaces its target and keeps the link,
+as preset saves do; a broken link is an error rather than being replaced.
 
 PNG encoding streams without a full-image CPU output buffer. The explicit `image`
 JPEG encoder uses an RGB8 CPU buffer (3 bytes per pixel) in addition to the current

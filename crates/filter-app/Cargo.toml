@@ -3,6 +3,7 @@ name = "filter-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 filter-core.workspace = true
@@ -14,11 +15,11 @@ egui-wgpu.workspace = true
 wgpu.workspace = true
 rfd.workspace = true
 bytemuck.workspace = true
-tempfile.workspace = true
 half.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 image.workspace = true
 png.workspace = true
 tiff.workspace = true
-pollster = "1"
+pollster.workspace = true

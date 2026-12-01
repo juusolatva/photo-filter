@@ -18,3 +18,15 @@ pub fn double_clicked(ui: &egui::Ui, response: &egui::Response) -> bool {
             i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary)
         })
 }
+
+/// Typed percent (an optional trailing `%` is accepted) back to a fraction,
+/// limited to `min..=max`. Non-finite input is rejected.
+pub fn parse_percent(text: &str, min: f64, max: f64) -> Option<f64> {
+    text.trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| (v / 100.0).clamp(min, max))
+}

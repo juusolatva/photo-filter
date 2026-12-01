@@ -6,6 +6,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+rust-version = "1.95"
 
 [workspace.dependencies]
 filter-core = { path = "crates/filter-core" }
@@ -21,7 +22,7 @@ egui-wgpu = "0.37"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "tiff"] }
 moxcms = { version = "0.9.2", features = ["extended_range"] }
 rfd = "0.18"
-pollster = "0.4"
+pollster = "1"
 png = "0.18"
 tiff = "0.11.3"
 tempfile = "3"

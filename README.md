@@ -7,7 +7,7 @@
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange?logo=rust)](Cargo.toml)
 [![License: MIT](https://img.shields.io/github/license/juusolatva/photo-filter)](LICENSE)
 
-A native Rust photo editor for Linux and Windows, with a Phase 0 viewer/export spike and the Phase 1 edit model and basic pointwise renderer from [the implementation plan](PLAN.md).
+A native Rust photo editor for Linux and Windows. It has a GPU viewport with full-resolution refinement, an edit and preset model, and a pointwise renderer (basic adjustments, tone curves, HSL mixer, color grading, channel mixer and monochrome, `.cube` LUTs and vignette) shared by preview and tiled PNG/JPEG/WebP/TIFF export. Spatial filters, grain and the custom filter stack are not implemented yet; see [the implementation plan](PLAN.md) for status.
 
 For hands-on checks, use the [Linux and Windows test checklist](docs/manual-testing.md).
 

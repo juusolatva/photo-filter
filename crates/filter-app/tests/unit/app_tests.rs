@@ -407,6 +407,27 @@ fn dropped_files_and_side_panel_states_render() {
     };
     assert!(has(&text, "Loaded: Warm"), "{text:?}");
 
+    // A dropped `.cube` loads as a LUT rather than failing as an image.
+    let lut_path = dir.join("Film.CUBE");
+    let mut cube = String::from("TITLE \"Dropped\"\nLUT_3D_SIZE 2\n");
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                cube.push_str(&format!("{r} {g} {b}\n"));
+            }
+        }
+    }
+    std::fs::write(&lut_path, cube).unwrap();
+    window.drop_file(&lut_path);
+    window.until("LUT load", |app| {
+        !app.dialog_open && app.edit.finishing.lut.cube().is_some()
+    });
+    assert_eq!(
+        window.app.edit.finishing.lut.cube().unwrap().title(),
+        "Dropped"
+    );
+    assert!(window.app.source.is_some(), "the image stays open");
+
     for (kind, line) in [
         (ExportKind::Png, "sRGB · preserves alpha"),
         (ExportKind::Jpeg, "8-bit sRGB · flattened alpha"),
@@ -1028,6 +1049,36 @@ fn color_mixer_drags_and_resets_are_single_undo_steps() {
     window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
     assert_eq!(window.app.edit.color.hsl[3].saturation, -0.5);
     assert_eq!(window.app.edit.color.hsl[6].lightness, 0.4);
+}
+
+#[test]
+#[ignore = "requires a Vulkan/DX12/Metal software adapter"]
+fn double_click_resets_basic_sliders_only_when_enabled() {
+    // Without an image the Basic sliders are disabled and ignore double-clicks.
+    let mut window = Window::new(None);
+    window.app.edit.tone.contrast = 0.4;
+    window.frame();
+    let contrast = window.find("Contrast");
+    let on_slider = egui::pos2(contrast.min.x - 60.0, contrast.center().y);
+    window.click_at(on_slider, egui::PointerButton::Primary);
+    window.click_at(on_slider, egui::PointerButton::Primary);
+    window.frame();
+    assert_eq!(window.app.edit.tone.contrast, 0.4);
+
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("photo.png");
+    write_image(&image, 64, 32);
+    let mut window = Window::new(Some(image));
+    window.loaded();
+    window.app.edit.tone.contrast = 0.4;
+    window.app.edit_changed();
+    window.frame();
+    let contrast = window.find("Contrast");
+    let on_slider = egui::pos2(contrast.min.x - 60.0, contrast.center().y);
+    window.click_at(on_slider, egui::PointerButton::Primary);
+    window.click_at(on_slider, egui::PointerButton::Primary);
+    window.frame();
+    assert_eq!(window.app.edit.tone.contrast, 0.0);
 }
 
 #[test]

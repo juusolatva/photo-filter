@@ -219,7 +219,8 @@ rejects a v2 file with "unsupported preset schema version 2" instead of silently
 the look. `EditState` serialization is otherwise unversioned and only presets write it.
 Applying a preset keeps the current `Arc` for an identical LUT, so it adds no upload.
 A Finishing section holding a LUT and/or a vignette is renderable; nonzero grain still makes
-the section unsupported. The vignette keys existed in schema v1, so a vignette does not raise
+the section unsupported. Grain size and roughness are ignored while grain amount is 0, as are
+sharpening radius and threshold while sharpening amount is 0. The vignette keys existed in schema v1, so a vignette does not raise
 the schema version. Vignette values are validated (amount and roundness −1…+1, midpoint and
 feather 0…1); a file with values outside those ranges is rejected rather than rescaled.
 
