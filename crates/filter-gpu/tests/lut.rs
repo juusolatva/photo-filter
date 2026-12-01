@@ -509,3 +509,42 @@ fn viewport_histogram_and_probe_share_one_lut_texture() {
     );
     assert_eq!(cache.uploads(), 3);
 }
+
+#[test]
+#[ignore = "requires a Vulkan/DX12/Metal software adapter"]
+fn reused_tile_resources_follow_snapshot_changes_between_tiles() {
+    use filter_gpu::TilePlan;
+    let (device, queue) = gpu();
+    let image = image(40, 24);
+    let renderer = TiledRenderer::new(&device);
+    let lut = Arc::new(film_lut(17, SHIFTED));
+    let mut curved = lut_edit(&lut, 0.7);
+    curved.curves.master.0 = vec![[0.0, 0.1], [0.5, 0.4], [1.0, 0.9]];
+    // Different curves, Finishing params and LUT presence, cycled per tile.
+    let snapshots = [
+        graded(&lut, 1.0),
+        adjustments(&lut, 0.0),
+        BasicAdjustments::new(&curved).unwrap(),
+        graded(&lut, 0.4),
+    ];
+    // 40x24 with edge 16 mixes interior and smaller edge tiles.
+    let plan = TilePlan::new(40, 24, &device.limits(), 16).unwrap();
+    for (i, tile) in plan.tiles().enumerate() {
+        let settings = &snapshots[i % snapshots.len()];
+        let mut pending = renderer
+            .submit_adjusted(&device, &queue, &image, tile, settings)
+            .unwrap();
+        let data = read_tile(&device, &mut pending);
+        for (row, data) in data.chunks_exact(tile.width as usize).enumerate() {
+            for (col, got) in data.iter().enumerate() {
+                let (x, y) = (tile.x as usize + col, tile.y as usize + row);
+                let source = image.pixels()[y * 40 + x].map(f16::to_f32);
+                compare_stored(
+                    settings.pixel(source),
+                    got.map(f16::to_f32),
+                    &format!("tile {i} ({x},{y})"),
+                );
+            }
+        }
+    }
+}

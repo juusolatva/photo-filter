@@ -379,8 +379,9 @@ use separate Oklab round trips on either side of the curve stage.
 The viewport, region tiles, export tiles, histogram and cursor probe bind the same
 16,416-byte `ToneCurves` uniform layout. Viewport frames share one table per
 renderer (`ViewportRenderer::set_adjustments`, called from the paint callback), so
-per-tile uniforms stay small. Other paths write their own table before each
-submission.
+per-tile uniforms stay small. The viewport, histogram and probe skip the upload when
+the snapshot or its tables are unchanged. Tiled export writes one table per snapshot
+and reuses it, with the Finishing params, across tiles.
 
 ## Cube LUT (look)
 
@@ -441,8 +442,11 @@ binding 0 is the `curves` table, binding 1 `lut_tex` and binding 2
 `finish: FinishParams` (80 bytes; rows 0-2 are the LUT's
 domain minimum and strength, domain maximum and an active flag, reciprocal width and
 `N - 1`; rows 3-4 belong to the [vignette](#vignette)). The shared `lut.wgsl` holds `lut_at`, `lut_tetra` and
-`lut_stage`. The viewport, histogram and probe each own one fixed 65^3 texture and params
-buffer, so their bind groups never go stale and a smaller LUT uploads into a sub-extent.
+`lut_stage`. The viewport, histogram and probe share one fixed 65^3 texture (`LutCache`;
+the app passes the viewport's to the others), so a LUT uploads once, and each owns its
+params buffer. Each writes the lattice right before its own submission, so work already
+submitted keeps its lattice. Bind groups never go stale and a smaller LUT uploads into a
+sub-extent.
 Tiled export creates one exactly sized texture per distinct LUT and a 1x1x1 dummy when none
 is active. `ViewportRenderer::set_adjustments` writes the curve tables and always writes the 80
 bytes (including the vignette rows), so the curves, LUT and vignette cannot be set apart; it uploads the lattice only for a

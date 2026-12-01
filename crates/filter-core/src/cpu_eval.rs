@@ -73,6 +73,8 @@ pub struct BasicAdjustments {
     lut: Option<LutStage>,
     /// Finishing vignette; `None` at amount 0.
     vignette: Option<VignetteStage>,
+    /// `FinishParams` rows, derived once from `lut` and `vignette`.
+    finish: FinishRows,
 }
 impl Default for BasicAdjustments {
     fn default() -> Self {
@@ -177,11 +179,13 @@ impl BasicAdjustments {
             feather: f.vignette_feather,
             crop: edit.crop.0,
         });
+        let finish = finish_rows(lut.as_ref(), vignette.as_ref());
         Ok(Self {
             rows,
             curves,
             lut,
             vignette,
+            finish,
         })
     }
     /// Exposure-only snapshot. Like EditState, accepts finite EV in [-5, 5].
@@ -216,39 +220,16 @@ impl BasicAdjustments {
     /// neutral snapshot and no LUT or vignette is active. Callers must not decide
     /// neutrality from `uniform_rows()` alone.
     pub fn is_neutral(&self) -> bool {
+        static NEUTRAL_ROWS: std::sync::OnceLock<BasicRows> = std::sync::OnceLock::new();
         self.lut.is_none()
             && self.vignette.is_none()
-            && self.rows == Self::default().rows
             && self.curves.is_none()
+            && self.rows == *NEUTRAL_ROWS.get_or_init(|| Self::default().rows)
     }
     /// `FinishParams` rows for the GPU, from which the CPU stages also read their
-    /// parameters so both sides use identical f32 values.
+    /// parameters so both sides use identical f32 values. Computed once in `new`.
     pub fn finish_rows(&self) -> FinishRows {
-        let mut rows = [[0.0; 4]; FINISH_ROWS];
-        if let Some(stage) = &self.lut {
-            let (min, max) = (stage.lut.domain_min(), stage.lut.domain_max());
-            let inv = std::array::from_fn::<f32, 3, _>(|c| 1.0 / (max[c] - min[c]));
-            rows[0] = [min[0], min[1], min[2], stage.strength];
-            rows[1] = [max[0], max[1], max[2], 1.0];
-            rows[2] = [inv[0], inv[1], inv[2], (stage.lut.size() - 1) as f32];
-        }
-        if let Some(v) = &self.vignette {
-            // Ramp over normalized radius: starts at `midpoint * (1 - feather)` and
-            // ends at `midpoint + (1 - midpoint) * feather`, at least
-            // VIGNETTE_MIN_RAMP wide. Computed in f64, narrowed once.
-            let (m, f) = (f64::from(v.midpoint), f64::from(v.feather));
-            let lo = m * (1.0 - f);
-            let hi = (m + (1.0 - m) * f).max(lo + f64::from(VIGNETTE_MIN_RAMP));
-            let [l, t, r, b] = v.crop.map(f64::from);
-            rows[3] = [v.amount, lo as f32, (1.0 / (hi - lo)) as f32, v.roundness];
-            rows[4] = [
-                ((l + r) * 0.5) as f32,
-                ((t + b) * 0.5) as f32,
-                (2.0 / (r - l)) as f32,
-                (2.0 / (b - t)) as f32,
-            ];
-        }
-        rows
+        self.finish
     }
 
     /// Position-independent evaluation. Only valid without an active vignette;
@@ -410,6 +391,36 @@ impl BasicAdjustments {
 pub fn pixel_uv(x: u32, y: u32, frame: [f32; 2]) -> [f32; 2] {
     [(x as f32 + 0.5) / frame[0], (y as f32 + 0.5) / frame[1]]
 }
+/// `FinishParams` rows for the active LUT and vignette stages (zero rows when
+/// a stage is skipped). See [`BasicAdjustments::finish_rows`].
+fn finish_rows(lut: Option<&LutStage>, vignette: Option<&VignetteStage>) -> FinishRows {
+    let mut rows = [[0.0; 4]; FINISH_ROWS];
+    if let Some(stage) = lut {
+        let (min, max) = (stage.lut.domain_min(), stage.lut.domain_max());
+        let inv = std::array::from_fn::<f32, 3, _>(|c| 1.0 / (max[c] - min[c]));
+        rows[0] = [min[0], min[1], min[2], stage.strength];
+        rows[1] = [max[0], max[1], max[2], 1.0];
+        rows[2] = [inv[0], inv[1], inv[2], (stage.lut.size() - 1) as f32];
+    }
+    if let Some(v) = vignette {
+        // Ramp over normalized radius: starts at `midpoint * (1 - feather)` and
+        // ends at `midpoint + (1 - midpoint) * feather`, at least
+        // VIGNETTE_MIN_RAMP wide. Computed in f64, narrowed once.
+        let (m, f) = (f64::from(v.midpoint), f64::from(v.feather));
+        let lo = m * (1.0 - f);
+        let hi = (m + (1.0 - m) * f).max(lo + f64::from(VIGNETTE_MIN_RAMP));
+        let [l, t, r, b] = v.crop.map(f64::from);
+        rows[3] = [v.amount, lo as f32, (1.0 / (hi - lo)) as f32, v.roundness];
+        rows[4] = [
+            ((l + r) * 0.5) as f32,
+            ((t + b) * 0.5) as f32,
+            (2.0 / (r - l)) as f32,
+            (2.0 / (b - t)) as f32,
+        ];
+    }
+    rows
+}
+
 /// See [`BasicAdjustments::vignette_gain`]. `v` and `crop` are `finish_rows()`
 /// rows 3 and 4. Radius is 1 at the crop corners: an ellipse following the crop
 /// at roundness 0, a circle at +1 and a rounded square (max norm) at -1.

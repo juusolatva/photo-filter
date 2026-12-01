@@ -1,7 +1,12 @@
 //! One-tile-per-submit working-space basic adjustments and asynchronous, row-padded readback.
 use crate::stages;
 use anyhow::{Context, Result, bail, ensure};
-use filter_core::{ImageBuffer, cpu_eval::BasicAdjustments, lut::CubeLut};
+use filter_core::{
+    ImageBuffer,
+    cpu_eval::{BasicAdjustments, FinishRows},
+    curve::CurveLut,
+    lut::CubeLut,
+};
 use half::f16;
 use std::sync::{
     Arc, Mutex,
@@ -93,6 +98,39 @@ struct TiledLut {
     lut: Arc<CubeLut>,
     view: wgpu::TextureView,
 }
+/// Tile resources reused while the tile size stays the same (every interior
+/// tile of an export): textures, the per-tile parameter buffer and their bind group.
+struct PassResources {
+    extent: wgpu::Extent3d,
+    params_len: usize,
+    input: wgpu::Texture,
+    output: wgpu::Texture,
+    uniform: wgpu::Buffer,
+    group: wgpu::BindGroup,
+}
+/// Shared stage resources reused while the snapshot stays the same (every tile
+/// of an export): curve tables, Finishing params and the LUT view.
+struct StageResources {
+    finish: FinishRows,
+    curves: Option<Arc<CurveLut>>,
+    lut_view: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+impl StageResources {
+    fn matches(&self, adjustments: &BasicAdjustments, lut_view: &wgpu::TextureView) -> bool {
+        let same_curves = match (&self.curves, adjustments.curves()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || **a == **b,
+            _ => false,
+        };
+        same_curves && self.finish == adjustments.finish_rows() && self.lut_view == *lut_view
+    }
+}
+#[derive(Default)]
+struct TileResources {
+    pass: Option<PassResources>,
+    stage: Option<StageResources>,
+}
 pub struct TiledRenderer {
     pipeline: wgpu::ComputePipeline,
     pass_layout: wgpu::BindGroupLayout,
@@ -102,6 +140,7 @@ pub struct TiledRenderer {
     /// Created once per distinct LUT, not per tile.
     lut: Mutex<Option<TiledLut>>,
     lut_uploads: AtomicU64,
+    resources: Mutex<TileResources>,
 }
 impl TiledRenderer {
     pub fn new(device: &wgpu::Device) -> Self {
@@ -141,6 +180,100 @@ impl TiledRenderer {
             dummy_lut: crate::lut::lut_view(&dummy),
             lut: Mutex::new(None),
             lut_uploads: AtomicU64::new(0),
+            resources: Mutex::new(TileResources::default()),
+        }
+    }
+    fn pass_resources(
+        &self,
+        device: &wgpu::Device,
+        extent: wgpu::Extent3d,
+        params_len: usize,
+    ) -> PassResources {
+        let texture = |label, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let input = texture(
+            "source tile",
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let output = texture(
+            "rendered tile",
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        );
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile parameters and global region"),
+            size: params_len as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tile bindings"),
+            layout: &self.pass_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &input.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(
+                        &output.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        PassResources {
+            extent,
+            params_len,
+            input,
+            output,
+            uniform,
+            group,
+        }
+    }
+    fn stage_resources(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        adjustments: &BasicAdjustments,
+        lut_view: wgpu::TextureView,
+    ) -> StageResources {
+        let finish = adjustments.finish_rows();
+        let finish_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tile Finishing params"),
+            contents: bytemuck::cast_slice(&finish),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let curves = super::curve_buffer(device, "tile tone curves");
+        super::write_curves(queue, &curves, adjustments);
+        let group = stages::bind_group(
+            device,
+            &self.stage_layout,
+            "tile stage bindings",
+            &curves,
+            &lut_view,
+            &finish_buffer,
+        );
+        StageResources {
+            finish,
+            curves: adjustments.curves().cloned(),
+            lut_view,
+            group,
         }
     }
     /// LUT textures created and uploaded so far (diagnostics and tests).
@@ -242,33 +375,50 @@ impl TiledRenderer {
             height: tile.height,
             depth_or_array_layers: 1,
         };
-        let texture = |label, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let input = texture(
-            "source tile",
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        );
-        let output = texture(
-            "exposed tile",
-            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        );
-        let mut pixels = Vec::with_capacity(tile.width as usize * tile.height as usize);
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(tile.width as usize * tile.height as usize)?;
         for y in tile.y..tile.y + tile.height {
             let start = y as usize * source.width() as usize + tile.x as usize;
             pixels.extend_from_slice(&source.pixels()[start..start + tile.width as usize]);
         }
+        let mut params = Vec::from(bytemuck::cast_slice(adjustments.uniform_rows()));
+        params.extend_from_slice(bytemuck::cast_slice(&[
+            tile.x,
+            tile.y,
+            source.width(),
+            source.height(),
+        ]));
+        let lut_view = self.lut_view(device, queue, adjustments)?;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        // Held through submission so concurrent submits cannot interleave writes
+        // to the shared resources. Writes made now apply before this submission
+        // and after every earlier one, so reuse never affects earlier tiles.
+        let mut resources = self
+            .resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let TileResources { pass, stage } = &mut *resources;
+        if pass
+            .as_ref()
+            .is_none_or(|p| p.extent != extent || p.params_len != params.len())
+        {
+            *pass = Some(self.pass_resources(device, extent, params.len()));
+        }
+        let pass = pass.as_ref().expect("created above");
+        if stage
+            .as_ref()
+            .is_none_or(|s| !s.matches(adjustments, &lut_view))
+        {
+            *stage = Some(self.stage_resources(device, queue, adjustments, lut_view));
+        }
+        let stage = stage.as_ref().expect("created above");
         queue.write_texture(
-            input.as_image_copy(),
+            pass.input.as_image_copy(),
             bytemuck::cast_slice(&pixels),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
@@ -277,72 +427,17 @@ impl TiledRenderer {
             },
             extent,
         );
-        let mut params = Vec::from(bytemuck::cast_slice(adjustments.uniform_rows()));
-        params.extend_from_slice(bytemuck::cast_slice(&[
-            tile.x,
-            tile.y,
-            source.width(),
-            source.height(),
-        ]));
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tile parameters and global region"),
-            contents: &params,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let lut_view = self.lut_view(device, queue, adjustments)?;
-        let lut_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tile Finishing params"),
-            contents: bytemuck::cast_slice(&adjustments.finish_rows()),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let curves = super::curve_buffer(device, "tile tone curves");
-        super::write_curves(queue, &curves, adjustments);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tile bindings"),
-            layout: &self.pass_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &input.create_view(&Default::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(
-                        &output.create_view(&Default::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform.as_entire_binding(),
-                },
-            ],
-        });
-        let stage_bindings = stages::bind_group(
-            device,
-            &self.stage_layout,
-            "tile stage bindings",
-            &curves,
-            &lut_view,
-            &lut_params,
-        );
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tile readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        queue.write_buffer(&pass.uniform, 0, &params);
         let mut encoder = device.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_bind_group(stages::GROUP, &stage_bindings, &[]);
-            pass.dispatch_workgroups(tile.width.div_ceil(8), tile.height.div_ceil(8), 1);
+            let mut compute = encoder.begin_compute_pass(&Default::default());
+            compute.set_pipeline(&self.pipeline);
+            compute.set_bind_group(0, &pass.group, &[]);
+            compute.set_bind_group(stages::GROUP, &stage.group, &[]);
+            compute.dispatch_workgroups(tile.width.div_ceil(8), tile.height.div_ceil(8), 1);
         }
         encoder.copy_texture_to_buffer(
-            output.as_image_copy(),
+            pass.output.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -385,8 +480,15 @@ impl PendingTile {
             }
             Ok(result) => result.context("GPU tile mapping failed")?,
         }
+        let mut pixels = Vec::new();
+        if let Err(error) =
+            pixels.try_reserve_exact(self.tile.width as usize * self.tile.height as usize)
+        {
+            // The mapping succeeded, so release it before reporting.
+            self.buffer.unmap();
+            return Err(error).context("Could not allocate tile pixels");
+        }
         let mapped = self.buffer.slice(..).get_mapped_range()?;
-        let mut pixels = Vec::with_capacity(self.tile.width as usize * self.tile.height as usize);
         for row in mapped.chunks_exact(self.stride) {
             // Explicit little-endian decoding avoids depending on mapped pointer alignment.
             for pixel in row[..self.tile.width as usize * 8].as_chunks::<8>().0 {
