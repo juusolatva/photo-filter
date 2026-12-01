@@ -7,10 +7,12 @@ use eframe::egui;
 /// egui counts a double-click soon after an earlier click or drag release as a
 /// triple-click, so that counts too. The response also covers the value box, and
 /// double-clicking its text while typing a number must not reset the value under
-/// the edit, so nothing fires while a text edit has focus.
+/// the edit, so nothing fires while a text edit has focus. Disabled sliders do not
+/// reset.
 pub fn double_clicked(ui: &egui::Ui, response: &egui::Response) -> bool {
     let primary = egui::PointerButton::Primary;
-    response.contains_pointer()
+    response.enabled()
+        && response.contains_pointer()
         && !ui.ctx().text_edit_focused()
         && ui.input(|i| {
             i.pointer.button_double_clicked(primary) || i.pointer.button_triple_clicked(primary)

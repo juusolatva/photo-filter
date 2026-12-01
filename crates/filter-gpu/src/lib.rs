@@ -551,8 +551,10 @@ impl ExposureRenderer {
 /// Affine map from viewport UV to normalized source coordinates (scale xy, offset
 /// zw), folded in f64 from the same chain the fragment shader samples through:
 /// `texture_uv = uv.xy + (viewport_uv - rect.xy) / rect.zw * uv.zw`, then
-/// `source_uv = origin + texture_uv * extent`.
+/// `source_uv = origin + texture_uv * extent`. `rect` is a normalized viewport
+/// rect; callers only place frames with a positive size.
 fn source_place(placement: Placement, uv: [f32; 4], rect: [f32; 4]) -> [f32; 4] {
+    debug_assert!(rect[2] > 0.0 && rect[3] > 0.0, "empty frame rect {rect:?}");
     let [u, r] = [uv, rect].map(|v| v.map(f64::from));
     std::array::from_fn::<f32, 4, _>(|i| {
         let c = i % 2;
