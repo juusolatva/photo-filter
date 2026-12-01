@@ -16,7 +16,7 @@ pub struct GpuProbe {
     pipeline: wgpu::ComputePipeline,
     pixel: wgpu::Buffer,
     params: wgpu::Buffer,
-    curves: wgpu::Buffer,
+    curves: super::CurveBuffer,
     lut: crate::lut::FinishingGpu,
     output: wgpu::Buffer,
     bindings: wgpu::BindGroup,
@@ -25,6 +25,10 @@ pub struct GpuProbe {
 }
 impl GpuProbe {
     pub fn new(device: &wgpu::Device) -> Result<Self> {
+        Self::with_lut_cache(device, &crate::LutCache::new(device)?)
+    }
+    /// Like [`Self::new`], sharing an existing LUT texture on the same device.
+    pub fn with_lut_cache(device: &wgpu::Device, cache: &crate::LutCache) -> Result<Self> {
         let limits = device.limits();
         ensure!(
             limits.max_buffer_size >= PARAM_BYTES
@@ -67,8 +71,9 @@ impl GpuProbe {
             contents: bytemuck::cast_slice(BasicAdjustments::default().uniform_rows()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let curves = super::curve_buffer(device, "color probe tone curves");
-        let lut = crate::lut::FinishingGpu::new(device, "color probe LUT")?;
+        let curves = super::CurveBuffer::new(device, "color probe tone curves");
+        let lut =
+            crate::lut::FinishingGpu::new(device, "color probe Finishing params", cache.clone());
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("color probe output"),
             size: BYTES,
@@ -97,7 +102,7 @@ impl GpuProbe {
             device,
             &stage_layout,
             "color probe stage bindings",
-            &curves,
+            &curves.buffer,
             lut.view(),
             lut.params(),
         );
@@ -140,17 +145,19 @@ impl GpuProbe {
         let uv = filter_core::cpu_eval::pixel_uv(xy[0], xy[1], frame);
         let probe = [pixel, [uv[0], uv[1], frame[0], frame[1]]];
         // Only fails for a lattice beyond the device limit, which `new` rules out.
-        if self.lut.set(queue, settings).is_err() {
+        if self.lut.check(settings).is_err() {
             return false;
         }
+        // Queue writes happen only once a readback slot is available.
         self.readback.submit(device, generation, |readback| {
+            self.lut.write(queue, settings);
             queue.write_buffer(&self.pixel, 0, bytemuck::cast_slice(&probe));
             queue.write_buffer(
                 &self.params,
                 0,
                 bytemuck::cast_slice(settings.uniform_rows()),
             );
-            super::write_curves(queue, &self.curves, settings);
+            self.curves.write(queue, settings);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("color probe dispatch and copy"),
             });

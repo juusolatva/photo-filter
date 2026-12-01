@@ -117,7 +117,7 @@ fn histogram_ui_coalesces_edits_and_refreshes_the_reserved_panel() {
         )
         .unwrap();
         let source = renderer.upload(&device, &queue, &image).unwrap();
-        let mut histogram = HistogramUi::new(&device);
+        let mut histogram = HistogramUi::new(&device, &filter_gpu::LutCache::new(&device).unwrap());
         let neutral = BasicAdjustments::default();
         let bright = BasicAdjustments::exposure(1.0).unwrap();
         let latest = BasicAdjustments::exposure(-1.0).unwrap();
