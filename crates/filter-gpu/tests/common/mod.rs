@@ -172,16 +172,17 @@ pub fn compare_stored(expected: [f32; 4], actual: [f32; 4], what: &str) {
 }
 
 /// Compute harness running `apply_basic` over f32 pixels with the LUT bound
-/// exactly as the renderers bind it (texture of the LUT's size, 48-byte params).
+/// exactly as the renderers bind it (texture of the LUT's size, 80-byte FinishParams).
 pub struct Runner {
     pipeline: wgpu::ComputePipeline,
 }
 impl Runner {
     pub fn new(device: &wgpu::Device) -> Self {
         let code = format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             include_str!("../../src/working.wgsl"),
             include_str!("../../src/lut.wgsl"),
+            include_str!("../../src/vignette.wgsl"),
             include_str!("../../src/output.wgsl"),
             r#"
             @group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
@@ -189,10 +190,15 @@ impl Runner {
             @group(0) @binding(2) var<uniform> params: BasicParams;
             @group(0) @binding(3) var<uniform> curves: ToneCurves;
             @group(0) @binding(4) var lut_tex: texture_3d<f32>;
-            @group(0) @binding(5) var<uniform> lutp: LutParams;
+            @group(0) @binding(5) var<uniform> finish: FinishParams;
+            // Per pixel: normalized source uv (xy) and source size in pixels (zw).
+            @group(0) @binding(6) var<storage, read> positions: array<vec4<f32>>;
             @compute @workgroup_size(64)
             fn main(@builtin(global_invocation_id) id:vec3<u32>) {
-                if id.x < arrayLength(&input) { output[id.x]=apply_basic(input[id.x],params); }
+                if id.x < arrayLength(&input) {
+                    let p = positions[id.x];
+                    output[id.x]=apply_basic(input[id.x],params,p.xy,p.zw);
+                }
             }
         "#
         );
@@ -210,6 +216,7 @@ impl Runner {
         });
         Self { pipeline }
     }
+    /// Every pixel at the centre of a 1x1 source; only valid without a vignette.
     pub fn run(
         &self,
         device: &wgpu::Device,
@@ -217,6 +224,20 @@ impl Runner {
         input: &[[f32; 4]],
         settings: &BasicAdjustments,
     ) -> Vec<[f32; 4]> {
+        let positions = vec![[0.5, 0.5, 1.0, 1.0]; input.len()];
+        self.run_at(device, queue, input, &positions, settings)
+    }
+    /// `positions[i]` is pixel i's normalized source uv and the source size in
+    /// pixels, `[u, v, width, height]`, as passed to `BasicAdjustments::pixel_at`.
+    pub fn run_at(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        input: &[[f32; 4]],
+        positions: &[[f32; 4]],
+        settings: &BasicAdjustments,
+    ) -> Vec<[f32; 4]> {
+        assert_eq!(input.len(), positions.len());
         let buffer = |contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -226,6 +247,7 @@ impl Runner {
         };
         let size = (input.len() * 16) as u64;
         let source = buffer(bytemuck::cast_slice(input), wgpu::BufferUsages::STORAGE);
+        let positions = buffer(bytemuck::cast_slice(positions), wgpu::BufferUsages::STORAGE);
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -248,7 +270,7 @@ impl Runner {
         );
         let curves = buffer(&tables, wgpu::BufferUsages::UNIFORM);
         let lut_params = buffer(
-            bytemuck::cast_slice(&settings.lut_rows()),
+            bytemuck::cast_slice(&settings.finish_rows()),
             wgpu::BufferUsages::UNIFORM,
         );
         let lut_view = exact_lut_view(device, queue, settings);
@@ -262,6 +284,7 @@ impl Runner {
                 entry(3, curves.as_entire_binding()),
                 entry(4, wgpu::BindingResource::TextureView(&lut_view)),
                 entry(5, lut_params.as_entire_binding()),
+                entry(6, positions.as_entire_binding()),
             ],
         });
         let mut encoder = device.create_command_encoder(&Default::default());

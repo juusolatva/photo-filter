@@ -3,7 +3,9 @@
 The desktop app renders Exposure, relative Temperature/Tint, Brightness, Contrast,
 Highlights/Shadows, Whites/Blacks, the channel mixer and monochrome, master/red/green/blue
 tone curves, the 8-band HSL mixer, Vibrance and Saturation, then the three-wheel color grading,
-and last an optional `.cube` look ([Cube LUT](#cube-lut-look)).
+an optional `.cube` look ([Cube LUT](#cube-lut-look)) and last a crop-relative
+[vignette](#vignette). The vignette is the only stage that depends on pixel position; it
+reads no neighboring pixels.
 The mixer is folded into the white-balance matrix, so it runs right after exposure and
 before tone; see [stage order](#channel-mixer-and-monochrome). The controls leave the
 source untouched and feed both the proxy viewport and PNG/JPEG/WebP/TIFF export.
@@ -16,8 +18,9 @@ Reset clears the visible basic controls and preserves other edit sections.
 
 `filter-gpu/src/working.wgsl` is the canonical pixel implementation, included by
 both viewport and tile shaders. `filter-core::cpu_eval::BasicAdjustments` compiles
-an immutable validated snapshot and provides `pixel` and rayon-backed `apply` for
-CPU probes, future LUT baking and parity tests. GPU matrices and scalar uniforms
+an immutable validated snapshot and provides `pixel_at` (a pixel with its position),
+`pixel` (position-free edits only; debug builds assert no vignette) and rayon-backed
+`apply` for CPU probes, future LUT baking and parity tests. GPU matrices and scalar uniforms
 come from that same snapshot. The existing `ExposureRenderer` / `TiledExposure`
 type names and exposure-only methods remain available; the new
 `frame_region_adjusted` / `submit_adjusted` methods accept the full snapshot. Exposure-only methods now enforce the same
@@ -35,6 +38,8 @@ edit.tone.contrast = 0.3;
 edit.color.scalars.vibrance = 0.4;
 let settings = BasicAdjustments::new(&edit)?;
 let adjusted = settings.pixel([0.1, 0.2, 0.3, 0.5]); // straight linear Rec.2020
+// With a vignette, pass the pixel centre in normalized source coordinates and the
+// source size: `settings.pixel_at(rgba, pixel_uv(x, y, [w, h]), [w, h])`.
 # Ok::<(), filter_core::edit::ModelError>(())
 ```
 
@@ -47,7 +52,7 @@ those ranges are rejected; there is no silent rescaling. Defringe must be finite
 its engine definition.
 
 Nondefault unsupported settings cause `BasicAdjustments::new` to return an error,
-including clarity, detail, finishing, defringe and supported-schema custom nodes. Disabled, zero-opacity, and unknown
+including clarity, detail, grain, defringe and supported-schema custom nodes. Disabled, zero-opacity, and unknown
 custom nodes are skipped. Unknown payloads remain in the original edit/preset.
 This compiler does not mutate them. The current UI exposes implemented controls
 and [selective preset file save/load](presets.md#desktop-workflow). Applying
@@ -383,11 +388,11 @@ submission.
 An imported `.cube` 3D LUT is stored in `Finishing.lut` (`LutSlot`) with
 `Finishing.lut_strength` (0 to 1) and runs after the color stage and before alpha. Stage
 order: exposure/white balance/mixer, tone, curves, color stage (HSL, vibrance/saturation,
-grading), **LUT**. Vignette and grain are not implemented; when they are, they come after the
-LUT so grain is not graded by the look. The stage is skipped, bit-exactly, when no LUT is
+grading), **LUT**, vignette. The vignette and the future grain come after the LUT, so the
+look does not grade them. The stage is skipped, bit-exactly, when no LUT is
 present or the strength is 0. It is a wrapper around the existing adjustment body
-(`apply_basic` over `apply_adjust` in WGSL, `pixel_perturbed` over `adjust_perturbed` in
-the CPU reference), so the neutral and color-only early returns are unchanged.
+(`apply_basic` over `apply_adjust` in WGSL, `pixel_at`/`pixel_perturbed` over
+`adjust_perturbed` in the CPU reference), so the neutral and color-only early returns are unchanged.
 
 ```
 if any_nonfinite(rgb) { return rgb }          // same exponent-bit test on CPU and GPU
@@ -432,12 +437,13 @@ Output is not bit-accurate to the decimal values in the file. Lattice values mus
 
 **GPU plumbing.** The LUT lives outside `BasicParams`, which stays 256 bytes. Each of the
 viewport, tiled, histogram and probe shaders declares binding 4 (`lut_tex`) and binding 5
-(`lutp: LutParams`, 48 bytes: domain minimum and strength, domain maximum and an active
-flag, reciprocal width and `N - 1`). The shared `lut.wgsl` holds `lut_at`, `lut_tetra` and
+(`finish: FinishParams`, 80 bytes, declared in `vignette.wgsl`; rows 0-2 are the LUT's
+domain minimum and strength, domain maximum and an active flag, reciprocal width and
+`N - 1`; rows 3-4 belong to the [vignette](#vignette)). The shared `lut.wgsl` holds `lut_at`, `lut_tetra` and
 `lut_stage`. The viewport, histogram and probe each own one fixed 65^3 texture and params
 buffer, so their bind groups never go stale and a smaller LUT uploads into a sub-extent.
 Tiled export creates one exactly sized texture per distinct LUT and a 1x1x1 dummy when none
-is active. `set_lut` always writes the 48 bytes, and uploads the lattice only for a
+is active. `set_lut` always writes the 80 bytes (including the vignette rows), and uploads the lattice only for a
 different lattice, so a strength drag never re-uploads. The upload is a queue write; there is
 no polling or readback. A size above the device 3D texture limit returns an error and the
 viewport then renders without the LUT.
@@ -445,6 +451,61 @@ viewport then renders without the LUT.
 Neutrality audit: `BasicAdjustments::is_neutral()` is false for a LUT-only edit, and the
 histogram/probe change detection compares the LUT together with the uniform rows
 (`snapshot.rs`). Adding a stage that is neutral in `uniform_rows()` must update both.
+
+## Vignette
+
+`Finishing.vignette_amount` (−1…+1), `vignette_midpoint` (0…1), `vignette_roundness`
+(−1…+1) and `vignette_feather` (0…1) render as the last stage, after the LUT, as a pure gain
+on straight linear Rec.2020 RGB: hue and alpha are unchanged, there is no gamut issue, and
+nonfinite RGB passes through as in the LUT stage. Amount 0 skips the stage bit-exactly
+(`BasicAdjustments::vignette()` is `None`), whatever the other three values are.
+
+**Coordinates.** The vignette is defined relative to the crop rectangle (`EditState::crop`,
+normalized `[left, top, right, bottom]`), so a later crop tool keeps the meaning of saved
+edits. v1 validation still pins the crop to the full image. Every path evaluates the
+pixel centre in normalized source coordinates `uv = ((x + 0.5) / W, (y + 0.5) / H)` of the
+full-resolution `W` x `H` source:
+
+| Path | Position |
+| --- | --- |
+| Tiled export | integer global pixel `region.xy + id.xy`, so tiled and untiled output are identical |
+| Viewport (proxy and full-resolution tiles) | one affine map of the shared physical viewport coordinate (`place` in the frame uniform), folded in f64 on the CPU from the texture's placement in the source (`SourceTexture`; `with_source_size` for the proxy), the UV rect and the viewport rect; no per-quad interpolation |
+| Histogram | proxy pixel centres; the proxy covers the whole source, and the source size gives the aspect |
+| Cursor probe | the probed integer source pixel |
+| CPU reference | `pixel_uv(x, y, [W, H])`, with the same f32 expression as the GPU |
+
+Resized export renders at source resolution and then area-reduces, so the vignette is
+evaluated at source pixel centres before averaging.
+
+**Shape.** With crop centre `c` and half extents `h` (normalized), `d = (uv - c) / h` is −1…1
+over the crop and `a = (h.x W) / (h.y H)` is the crop aspect in pixels. Three radii are 1 at
+the crop corners:
+
+```
+ellipse = sqrt(d.x² + d.y²) / sqrt(2)            // follows the crop: roundness 0
+circle  = sqrt((a d.x)² + d.y²) / sqrt(a² + 1)   // equal pixel distance: roundness +1
+square  = max(|d.x|, |d.y|)                      // rounded rectangle: roundness −1
+r = roundness >= 0 ? ellipse + roundness (circle − ellipse)
+                   : ellipse − roundness (square − ellipse)
+lo = midpoint (1 − feather)
+hi = max(midpoint + (1 − midpoint) feather, lo + 0.01)
+t  = smoothstep(lo, hi, r)                       // explicit, not the WGSL builtin
+gain = 1 + amount t
+```
+
+Negative amounts darken (−1 reaches black at the end of the ramp); positive amounts lighten
+by up to 2x linear light (+1 stop). The 0.01 minimum ramp keeps the falloff continuous at
+zero feather, so the CPU and GPU never differ by a whole step at the edge. At midpoint 1 and
+feather 0 the ramp starts at the corners and the stage has no visible effect.
+
+**Uniforms.** `finish_rows()` rows 3-4 hold `[amount, lo, 1 / (hi − lo), roundness]` and
+`[c.x, c.y, 1 / h.x, 1 / h.y]`, computed in f64 and narrowed once; both are zero when the
+stage is inactive. The CPU reference reads the same f32 values. `vignette_gain` in
+`vignette.wgsl` mirrors `cpu_eval::vignette_gain` expression for expression, with explicit
+`sqrt` and mixes instead of `length` and `mix`. The source size reaches each shader with its
+position: the tiled `region`, the viewport `frame` row, the histogram `frame` row and the
+probe's position row. `snapshot.rs` compares the vignette stage, and `is_neutral()` is false
+for a vignette-only edit.
 
 ## Output and verification
 
@@ -491,6 +552,11 @@ exactness, all six tetrahedra and tie rules against a brute-force evaluation, th
 the out-of-domain policy, strength 0 and 1, non-finite pixels, and software-adapter parity of
 the viewport f32 path and the f16 tile path (N = 2, 17 and 65, domains other than 0..1,
 alpha, negative and above-1 pixels) plus histogram, probe, upload caching and a neutral edit
-bit-exact with the no-LUT output. Tiled and untiled output
+bit-exact with the no-LUT output. Vignette tests cover the shape (centre and corner gains,
+symmetry, monotonic falloff, circle/ellipse/square in non-square frames, the minimum ramp),
+neutral bit-identity, order after the LUT, alpha and nonfinite pixels, and software-adapter
+parity of the f32 path over a control matrix, f16 tiles identical across tile sizes, viewport
+proxy and full-resolution frames, the compare split, the histogram of a proxy of another
+aspect and the probe at several positions, with the tolerances above. Tiled and untiled output
 must match exactly. Separate viewport and PNG/JPEG/WebP/TIFF integration tests exercise
 uniform layout, output transfer, alpha and the captured adjustment snapshot.

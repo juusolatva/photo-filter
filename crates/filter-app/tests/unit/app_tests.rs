@@ -5,7 +5,7 @@ use crate::export::ExportFormat;
 use crate::resize::ExportResize;
 use eframe::egui;
 use filter_core::{
-    edit::{EditState, GradingWheel, HslBand},
+    edit::{EditState, Finishing, GradingWheel, HslBand},
     preset::{Preset, Sections},
 };
 use std::path::{Path, PathBuf};
@@ -1028,6 +1028,155 @@ fn color_mixer_drags_and_resets_are_single_undo_steps() {
     window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
     assert_eq!(window.app.edit.color.hsl[3].saturation, -0.5);
     assert_eq!(window.app.edit.color.hsl[6].lightness, 0.4);
+}
+
+#[test]
+#[ignore = "requires a Vulkan/DX12/Metal software adapter"]
+fn vignette_drags_and_resets_are_single_undo_steps() {
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("photo.png");
+    write_image(&image, 64, 32);
+    let mut window = Window::new(Some(image));
+    window.loaded();
+    assert!(has(&window.frame(), "Vignette"));
+    window.click("Vignette");
+    for label in ["Amount", "Midpoint", "Roundness", "Feather"] {
+        assert!(has(&window.frame(), label), "{label}");
+    }
+    assert!(
+        window
+            .app
+            .adjustments
+            .as_ref()
+            .unwrap()
+            .vignette()
+            .is_none()
+    );
+    // Neutral: the reset button is disabled and does nothing.
+    window.click("Reset vignette");
+    assert!(!window.app.history.can_undo());
+
+    // The slider sits left of its "Amount" label and value box.
+    let amount = window.find("Amount");
+    let start = egui::pos2(amount.min.x - 150.0, amount.center().y);
+    window.press(start, true);
+    window.frame();
+    for step in 1..=5 {
+        window.events.push(egui::Event::PointerMoved(
+            start + egui::vec2(6.0 * step as f32, 0.0),
+        ));
+        window.frame();
+        assert!(window.app.edit_dirty && !window.app.history.can_undo());
+    }
+    window.frame();
+    window.press(start + egui::vec2(30.0, 0.0), false);
+    window.frame();
+    let dragged = window.app.edit.finishing.vignette_amount;
+    assert!(dragged != 0.0, "the drag changed the amount");
+    assert_eq!(window.app.edit.finishing.vignette_midpoint, 0.5);
+    assert!(!window.app.edit_dirty && window.app.history.can_undo());
+    assert!(
+        window
+            .app
+            .adjustments
+            .as_ref()
+            .unwrap()
+            .vignette()
+            .is_some(),
+        "the vignette reaches the renderer"
+    );
+    // Undo removes the whole drag in one step.
+    window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(window.app.edit, EditState::default());
+    assert!(!window.app.history.can_undo());
+    assert!(
+        window
+            .app
+            .adjustments
+            .as_ref()
+            .unwrap()
+            .vignette()
+            .is_none()
+    );
+    window.shortcut(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    assert_eq!(window.app.edit.finishing.vignette_amount, dragged);
+
+    // Double-clicking the slider returns it to zero. (egui's Slider senses drags
+    // only, so this relies on `slider::double_clicked`.)
+    let amount = window.find("Amount");
+    // Idle past egui's 0.3 s multi-click window (60 fps frames), so the drag
+    // release above does not join the clicks.
+    for _ in 0..30 {
+        window.frame();
+    }
+    let on_slider = egui::pos2(amount.min.x - 60.0, amount.center().y);
+    window.click_at(on_slider, egui::PointerButton::Primary);
+    window.click_at(on_slider, egui::PointerButton::Primary);
+    window.frame();
+    assert_eq!(window.app.edit.finishing.vignette_amount, 0.0);
+    // egui moves the slider to the first click, which settles as its own step;
+    // the reset is the next one.
+    window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_ne!(window.app.edit.finishing.vignette_amount, 0.0);
+    window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(window.app.edit.finishing.vignette_amount, dragged);
+
+    // Double-clicking the value box enters text editing and selects the text; it
+    // must not reset the value under the edit.
+    for _ in 0..30 {
+        window.frame();
+    }
+    let text = crate::mixer_ui::percent(f64::from(dragged));
+    let value_box = window.find(&text).center();
+    window.click_at(value_box, egui::PointerButton::Primary);
+    window.click_at(value_box, egui::PointerButton::Primary);
+    window.frame();
+    assert_eq!(window.app.edit.finishing.vignette_amount, dragged);
+    for pressed in [true, false] {
+        window.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        window.frame();
+    }
+    assert_eq!(window.app.edit.finishing.vignette_amount, dragged);
+
+    // Reset vignette clears all four in one step; other Finishing values stay.
+    window.app.edit.finishing.vignette_amount = -0.5;
+    window.app.edit.finishing.vignette_midpoint = 0.2;
+    window.app.edit.finishing.vignette_roundness = 0.7;
+    window.app.edit.finishing.vignette_feather = 0.9;
+    window.app.edit.finishing.lut_strength = 0.4;
+    window.app.edit_changed();
+    window.frame();
+    window.click("Reset vignette");
+    assert_eq!(
+        window.app.edit.finishing.vignette(),
+        Finishing::default().vignette()
+    );
+    assert_eq!(window.app.edit.finishing.lut_strength, 0.4);
+    assert!(
+        window
+            .app
+            .adjustments
+            .as_ref()
+            .unwrap()
+            .vignette()
+            .is_none()
+    );
+    window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(window.app.edit.finishing.vignette(), [-0.5, 0.2, 0.7, 0.9]);
+    // The button is disabled again after resetting: a second click is a no-op.
+    window.click("Reset vignette");
+    window.click("Reset vignette");
+    window.shortcut(egui::Modifiers::COMMAND, egui::Key::Z);
+    assert_eq!(window.app.edit.finishing.vignette(), [-0.5, 0.2, 0.7, 0.9]);
 }
 
 #[test]

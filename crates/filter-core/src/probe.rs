@@ -29,16 +29,29 @@ impl ProbeSample {
         }
     }
 
+    /// CPU reference for an edit without position-dependent stages (no vignette);
+    /// see [`Self::reference_at`].
+    pub fn reference(pixel: [f32; 4], settings: &BasicAdjustments) -> Self {
+        debug_assert!(settings.vignette().is_none(), "use reference_at");
+        Self::reference_at(pixel, settings, [0.5; 2], [1.0; 2])
+    }
     /// CPU reference. The GPU uses canonical WGSL on the original straight
     /// half-float source pixel, without proxy reduction or viewport sampling.
-    pub fn reference(pixel: [f32; 4], settings: &BasicAdjustments) -> Self {
+    /// `uv` is the pixel centre in normalized source coordinates of a `frame` =
+    /// `[width, height]` source (see `cpu_eval::pixel_uv`).
+    pub fn reference_at(
+        pixel: [f32; 4],
+        settings: &BasicAdjustments,
+        uv: [f32; 2],
+        frame: [f32; 2],
+    ) -> Self {
         if pixel[3] <= 0.0 {
             return Self::Transparent;
         }
         if !pixel.iter().all(|v| v.is_finite()) {
             return Self::Invalid;
         }
-        let [r, g, b, _] = settings.pixel(pixel);
+        let [r, g, b, _] = settings.pixel_at(pixel, uv, frame);
         let rgb = color::rec2020_to_linear_srgb([r, g, b]);
         Self::from_linear_srgb([rgb[0], rgb[1], rgb[2], pixel[3]])
     }

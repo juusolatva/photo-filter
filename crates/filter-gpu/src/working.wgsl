@@ -1,7 +1,8 @@
 // Canonical v1 basic pointwise stages, then the Finishing LUT stage (lut.wgsl). Keep cpu_eval's reference in parity tests.
 // Straight linear Rec.2020; no working-space clipping; alpha is unchanged.
-// BasicParams is unchanged by the LUT: apply_basic wraps apply_adjust and reads the
-// per-shader `lut_tex` / `lutp` globals (bindings 4 and 5) declared next to `curves`.
+// BasicParams is unchanged by the Finishing stages: apply_basic wraps apply_adjust and
+// reads the per-shader `lut_tex` / `finish` globals (bindings 4 and 5) declared next
+// to `curves`; see lut.wgsl and vignette.wgsl.
 // tone1.w flags active curves; color.z/color.w flag any perceptual/tone control.
 // flags.x/y/z flag an active HSL mixer / active grading / any active color stage and
 // flags.w is the grading pivot. The 16 rows are 256 bytes, matching
@@ -197,10 +198,13 @@ fn apply_adjust(pixel: vec4<f32>, p: BasicParams) -> vec4<f32> {
     }
     return vec4(rgb, pixel.a);
 }
-// Adjustments, then the Finishing LUT (lut.wgsl; its bindings 4 and 5 are declared
-// by each includer). Inactive LUTs return the adjusted pixel bit-exactly.
-fn apply_basic(pixel: vec4<f32>, p: BasicParams) -> vec4<f32> {
-    let r = apply_adjust(pixel, p);
-    if lutp.dmax.w == 0.0 { return r; }
-    return vec4(lut_stage(r.rgb), r.a);
+// Adjustments, then the Finishing LUT (lut.wgsl) and vignette (vignette.wgsl); their
+// bindings 4 and 5 are declared by each includer. Inactive stages return the
+// adjusted pixel bit-exactly. `uv` is the pixel centre in normalized source
+// coordinates and `frame` the full source size in pixels; only the vignette reads them.
+fn apply_basic(pixel: vec4<f32>, p: BasicParams, uv: vec2<f32>, frame: vec2<f32>) -> vec4<f32> {
+    var r = apply_adjust(pixel, p);
+    if finish.dmax.w != 0.0 { r = vec4(lut_stage(r.rgb), r.a); }
+    if finish.vignette.x == 0.0 { return r; }
+    return vec4(vignette_stage(r.rgb, uv, frame), r.a);
 }

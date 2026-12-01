@@ -1,8 +1,9 @@
 //! GPU storage for the Finishing `.cube` LUT: an `Rgba16Float` 3D texture read only
-//! with `textureLoad` (see `lut.wgsl`) and a 48-byte `LutParams` uniform.
+//! with `textureLoad` (see `lut.wgsl`), and the 80-byte `FinishParams` uniform it shares
+//! with the vignette (`vignette.wgsl`).
 use anyhow::{Result, ensure};
 use filter_core::{
-    cpu_eval::{BasicAdjustments, LutRows},
+    cpu_eval::{BasicAdjustments, FinishRows},
     lut::{CubeLut, LUT_MAX_SIZE},
 };
 use std::sync::{
@@ -10,8 +11,8 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Bytes of the `LutParams` uniform.
-pub(crate) const PARAM_BYTES: u64 = std::mem::size_of::<LutRows>() as u64;
+/// Bytes of the `FinishParams` uniform.
+pub(crate) const PARAM_BYTES: u64 = std::mem::size_of::<FinishRows>() as u64;
 const F16_ONE: u16 = 0x3c00;
 
 pub(crate) fn ensure_lut_limits(device: &wgpu::Device) -> Result<()> {
@@ -87,7 +88,7 @@ pub(crate) fn write_lattice(queue: &wgpu::Queue, texture: &wgpu::Texture, lut: &
         },
     );
 }
-pub(crate) fn write_params(queue: &wgpu::Queue, buffer: &wgpu::Buffer, rows: &LutRows) {
+pub(crate) fn write_params(queue: &wgpu::Queue, buffer: &wgpu::Buffer, rows: &FinishRows) {
     queue.write_buffer(buffer, 0, bytemuck::cast_slice(rows));
 }
 
@@ -131,21 +132,21 @@ impl LutGpu {
     pub(crate) fn set_max_dimension(&mut self, max: u32) {
         self.max_dimension = max;
     }
-    /// Write the 48-byte params always, and the lattice only when it differs
-    /// from the last upload (by `Arc`, then by content). Without an active LUT the
-    /// stage is flagged off. On error the stage is flagged off too.
+    /// Write the 80-byte Finishing params always, and the lattice only when it
+    /// differs from the last upload (by `Arc`, then by content). Without an active
+    /// LUT the stage is flagged off. On error the LUT stage is flagged off too,
+    /// while the vignette rows are still written.
     pub(crate) fn set(&self, queue: &wgpu::Queue, adjustments: &BasicAdjustments) -> Result<()> {
+        let mut rows = adjustments.finish_rows();
         let Some(stage) = adjustments.lut() else {
-            write_params(queue, &self.params, &adjustments.lut_rows());
+            write_params(queue, &self.params, &rows);
             return Ok(());
         };
         let result = ensure_lut_size(stage.lut.size(), self.max_dimension)
             .map(|()| self.upload(queue, &stage.lut));
-        let rows = if result.is_ok() {
-            adjustments.lut_rows()
-        } else {
-            [[0.0; 4]; 3]
-        };
+        if result.is_err() {
+            rows[..3].fill([0.0; 4]);
+        }
         write_params(queue, &self.params, &rows);
         result
     }

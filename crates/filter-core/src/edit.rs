@@ -1,7 +1,7 @@
 //! Concrete edit parameters. Basic calibration, tone (except clarity), tone curves,
 //! vibrance, saturation, the HSL mixer, grading, the channel mixer or monochrome and
-//! the Finishing `.cube` LUT (`lut`, `lut_strength`) render today; vignette, grain and
-//! the other sections reserve their preset contracts.
+//! the Finishing `.cube` LUT (`lut`, `lut_strength`) and vignette render today; grain
+//! and the other sections reserve their preset contracts.
 //!
 //! `EditState` serialization is unversioned and only presets write it. A preset that
 //! embeds a LUT is schema v2 so that older readers reject it instead of dropping the
@@ -358,8 +358,9 @@ impl Validate for Color {
     }
 }
 
-/// Normalized [left, top, right, bottom]. v1 keeps the full image, reserving the
-/// coordinate contract for future crop-relative vignette/mask implementations.
+/// Normalized [left, top, right, bottom]. v1 keeps the full image; the vignette is
+/// already defined relative to this rectangle (see `cpu_eval::vignette_gain`), so a
+/// later crop tool keeps the meaning of saved edits.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CropRect(pub [f32; 4]);
 impl Default for CropRect {
@@ -426,6 +427,25 @@ impl<'de> Deserialize<'de> for EditState {
         };
         edit.validate().map_err(serde::de::Error::custom)?;
         Ok(edit)
+    }
+}
+impl Finishing {
+    /// The four vignette controls: amount, midpoint, roundness, feather.
+    pub fn vignette(&self) -> [f32; 4] {
+        [
+            self.vignette_amount,
+            self.vignette_midpoint,
+            self.vignette_roundness,
+            self.vignette_feather,
+        ]
+    }
+    /// Reset the four vignette controls, keeping grain and the LUT.
+    pub fn reset_vignette(&mut self) {
+        let neutral = Self::default();
+        self.vignette_amount = neutral.vignette_amount;
+        self.vignette_midpoint = neutral.vignette_midpoint;
+        self.vignette_roundness = neutral.vignette_roundness;
+        self.vignette_feather = neutral.vignette_feather;
     }
 }
 impl EditState {
@@ -530,6 +550,19 @@ impl EditState {
             self.finishing.lut_strength,
             0.0..=1.0,
         )?;
+        let f = &self.finishing;
+        within("finishing.vignette_amount", f.vignette_amount, -1.0..=1.0)?;
+        within(
+            "finishing.vignette_midpoint",
+            f.vignette_midpoint,
+            0.0..=1.0,
+        )?;
+        within(
+            "finishing.vignette_roundness",
+            f.vignette_roundness,
+            -1.0..=1.0,
+        )?;
+        within("finishing.vignette_feather", f.vignette_feather, 0.0..=1.0)?;
         if self.custom_stack.len() > MAX_STACK_NODES {
             return Err(ModelError(format!(
                 "custom stack exceeds {MAX_STACK_NODES} nodes"

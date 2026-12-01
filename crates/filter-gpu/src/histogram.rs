@@ -2,7 +2,7 @@
 use crate::{SourceTexture, readback::Readback};
 use anyhow::{Result, ensure};
 use filter_core::{
-    cpu_eval::BasicAdjustments,
+    cpu_eval::{BASIC_ROWS, BasicAdjustments},
     histogram::{Histogram, WORDS},
 };
 use wgpu::util::DeviceExt;
@@ -50,7 +50,7 @@ impl GpuHistogram {
         });
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("histogram adjustments"),
-            contents: bytemuck::cast_slice(BasicAdjustments::default().uniform_rows()),
+            contents: bytemuck::cast_slice(&params_rows(&BasicAdjustments::default(), [1.0; 2])),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let counters = device.create_buffer(&wgpu::BufferDescriptor {
@@ -149,7 +149,7 @@ impl GpuHistogram {
             queue.write_buffer(
                 &self.params,
                 0,
-                bytemuck::cast_slice(adjustments.uniform_rows()),
+                bytemuck::cast_slice(&params_rows(adjustments, source.placement.frame)),
             );
             super::write_curves(queue, &self.curves, adjustments);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -190,6 +190,14 @@ impl GpuHistogram {
             .map(|(job, result)| (job.generation, result))
             .collect()
     }
+}
+
+/// `HistogramParams`: the basic rows, then the full source size in pixels.
+fn params_rows(adjustments: &BasicAdjustments, frame: [f32; 2]) -> [[f32; 4]; BASIC_ROWS + 1] {
+    let mut rows = [[0.0; 4]; BASIC_ROWS + 1];
+    rows[..BASIC_ROWS].copy_from_slice(adjustments.uniform_rows());
+    rows[BASIC_ROWS] = [frame[0], frame[1], 0.0, 0.0];
+    rows
 }
 
 #[cfg(test)]

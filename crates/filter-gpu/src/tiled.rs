@@ -267,8 +267,8 @@ impl TiledExposure {
         });
         let lut_view = self.lut_view(device, queue, adjustments)?;
         let lut_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tile LUT params"),
-            contents: bytemuck::cast_slice(&adjustments.lut_rows()),
+            label: Some("tile Finishing params"),
+            contents: bytemuck::cast_slice(&adjustments.finish_rows()),
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let curves = super::curve_buffer(device, "tile tone curves");

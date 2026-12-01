@@ -1,9 +1,11 @@
 //! CPU reference for the basic pointwise WGSL stages, in straight linear Rec.2020:
 //! calibration (with the folded channel mixer or monochrome), tone, tone curves, then
 //! the HSL mixer, vibrance/saturation and color grading, then the Finishing `.cube`
-//! LUT. The LUT stage wraps the rest (`pixel_perturbed` over `adjust_perturbed`) so
-//! the early returns of the adjustment stages stay intact; its parameters are the
-//! separate `lut_rows`, which keeps `BasicRows` at 256 bytes. Spatial filters and
+//! LUT and vignette. The Finishing stages wrap the rest (`pixel_at` over
+//! `adjust_perturbed`) so the early returns of the adjustment stages stay intact;
+//! their parameters are the separate `finish_rows`, which keeps `BasicRows` at 256
+//! bytes. The vignette is the only stage that depends on pixel position, so it
+//! needs `pixel_at`; `pixel` is for edits without one. Spatial filters and
 //! custom-stack execution are separate work.
 use crate::{
     color::{
@@ -30,17 +32,34 @@ const GRADE_START: usize = 12;
 /// active, w grading pivot.
 const FLAGS: usize = 15;
 
-/// Vec4 rows in the `LutParams` uniform (48 bytes).
-pub const LUT_ROWS: usize = 3;
-/// `LutParams`: row 0 domain min xyz and strength, row 1 domain max xyz and the
-/// active flag (0 or 1), row 2 `1 / (max - min)` xyz and `N - 1`. All zero when inactive.
-pub type LutRows = [[f32; 4]; LUT_ROWS];
+/// Vec4 rows in the `FinishParams` uniform (80 bytes).
+pub const FINISH_ROWS: usize = 5;
+/// `FinishParams`, see `vignette.wgsl`. Rows 0-2 are the LUT: row 0 domain min xyz
+/// and strength, row 1 domain max xyz and the active flag (0 or 1), row 2
+/// `1 / (max - min)` xyz and `N - 1`; all zero without an active LUT. Rows 3-4 are
+/// the vignette: row 3 amount, ramp start, `1 / ramp width` and roundness, row 4
+/// the crop centre xy and `1 / half extent` xy; all zero when the amount is zero.
+pub type FinishRows = [[f32; 4]; FINISH_ROWS];
+/// Narrowest vignette ramp, in normalized radius. Keeps the falloff continuous at
+/// zero feather, so CPU and GPU never differ by a whole step at the edge.
+pub const VIGNETTE_MIN_RAMP: f32 = 0.01;
 
 /// The active LUT stage: a LUT is present and its strength is above zero.
 #[derive(Clone, Debug)]
 pub struct LutStage {
     pub lut: Arc<CubeLut>,
     pub strength: f32,
+}
+
+/// The active vignette: a nonzero amount. Fields are the validated edit values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VignetteStage {
+    pub amount: f32,
+    pub midpoint: f32,
+    pub roundness: f32,
+    pub feather: f32,
+    /// Normalized crop [left, top, right, bottom] the vignette is relative to.
+    pub crop: [f32; 4],
 }
 
 /// Validated immutable snapshot, shared by CPU probes, preview and tiled export.
@@ -51,6 +70,8 @@ pub struct BasicAdjustments {
     curves: Option<Arc<CurveLut>>,
     /// Finishing LUT; `None` without a LUT or at strength 0.
     lut: Option<LutStage>,
+    /// Finishing vignette; `None` at amount 0.
+    vignette: Option<VignetteStage>,
 }
 impl Default for BasicAdjustments {
     fn default() -> Self {
@@ -76,9 +97,14 @@ impl BasicAdjustments {
         unsupported.color.scalars.grading_balance = 0.0;
         unsupported.color.scalars.channel_mixer = EditState::default().color.scalars.channel_mixer;
         unsupported.color.scalars.monochrome = false;
-        // The LUT renders (see `lut_rows`); vignette and grain stay rejected.
+        // The LUT and vignette render (see `finish_rows`); grain stays rejected.
+        let neutral = EditState::default().finishing;
         unsupported.finishing.lut = LutSlot::None;
-        unsupported.finishing.lut_strength = EditState::default().finishing.lut_strength;
+        unsupported.finishing.lut_strength = neutral.lut_strength;
+        unsupported.finishing.vignette_amount = neutral.vignette_amount;
+        unsupported.finishing.vignette_midpoint = neutral.vignette_midpoint;
+        unsupported.finishing.vignette_roundness = neutral.vignette_roundness;
+        unsupported.finishing.vignette_feather = neutral.vignette_feather;
         unsupported
             .custom_stack
             .retain(|n| n.effective_enabled() && n.opacity > 0.0);
@@ -146,7 +172,20 @@ impl BasicAdjustments {
                 lut: Arc::clone(lut),
                 strength: edit.finishing.lut_strength,
             });
-        Ok(Self { rows, curves, lut })
+        let f = &edit.finishing;
+        let vignette = (f.vignette_amount != 0.0).then_some(VignetteStage {
+            amount: f.vignette_amount,
+            midpoint: f.vignette_midpoint,
+            roundness: f.vignette_roundness,
+            feather: f.vignette_feather,
+            crop: edit.crop.0,
+        });
+        Ok(Self {
+            rows,
+            curves,
+            lut,
+            vignette,
+        })
     }
     /// Exposure-only snapshot. Like EditState, accepts finite EV in [-5, 5].
     pub fn exposure(ev: f32) -> Result<Self, ModelError> {
@@ -172,32 +211,74 @@ impl BasicAdjustments {
     pub fn lut(&self) -> Option<&LutStage> {
         self.lut.as_ref()
     }
-    /// True when no stage changes any pixel: the uniform rows match the exposure-free
-    /// neutral snapshot and no LUT is active. Callers must not decide neutrality
-    /// from `uniform_rows()` alone.
-    pub fn is_neutral(&self) -> bool {
-        self.lut.is_none() && self.rows == Self::default().rows && self.curves.is_none()
+    /// The active vignette, or `None` when the shader skips it.
+    pub fn vignette(&self) -> Option<&VignetteStage> {
+        self.vignette.as_ref()
     }
-    /// `LutParams` rows for the GPU, from which the CPU stage also reads its
-    /// domain, `inv` and strength so both sides use identical f32 values.
-    pub fn lut_rows(&self) -> LutRows {
-        let Some(stage) = &self.lut else {
-            return [[0.0; 4]; LUT_ROWS];
-        };
-        let (min, max) = (stage.lut.domain_min(), stage.lut.domain_max());
-        let inv = std::array::from_fn::<f32, 3, _>(|c| 1.0 / (max[c] - min[c]));
-        [
-            [min[0], min[1], min[2], stage.strength],
-            [max[0], max[1], max[2], 1.0],
-            [inv[0], inv[1], inv[2], (stage.lut.size() - 1) as f32],
-        ]
+    /// True when no stage changes any pixel: the uniform rows match the exposure-free
+    /// neutral snapshot and no LUT or vignette is active. Callers must not decide
+    /// neutrality from `uniform_rows()` alone.
+    pub fn is_neutral(&self) -> bool {
+        self.lut.is_none()
+            && self.vignette.is_none()
+            && self.rows == Self::default().rows
+            && self.curves.is_none()
+    }
+    /// `FinishParams` rows for the GPU, from which the CPU stages also read their
+    /// parameters so both sides use identical f32 values.
+    pub fn finish_rows(&self) -> FinishRows {
+        let mut rows = [[0.0; 4]; FINISH_ROWS];
+        if let Some(stage) = &self.lut {
+            let (min, max) = (stage.lut.domain_min(), stage.lut.domain_max());
+            let inv = std::array::from_fn::<f32, 3, _>(|c| 1.0 / (max[c] - min[c]));
+            rows[0] = [min[0], min[1], min[2], stage.strength];
+            rows[1] = [max[0], max[1], max[2], 1.0];
+            rows[2] = [inv[0], inv[1], inv[2], (stage.lut.size() - 1) as f32];
+        }
+        if let Some(v) = &self.vignette {
+            // Ramp over normalized radius: starts at `midpoint * (1 - feather)` and
+            // ends at `midpoint + (1 - midpoint) * feather`, at least
+            // VIGNETTE_MIN_RAMP wide. Computed in f64, narrowed once.
+            let (m, f) = (f64::from(v.midpoint), f64::from(v.feather));
+            let lo = m * (1.0 - f);
+            let hi = (m + (1.0 - m) * f).max(lo + f64::from(VIGNETTE_MIN_RAMP));
+            let [l, t, r, b] = v.crop.map(f64::from);
+            rows[3] = [v.amount, lo as f32, (1.0 / (hi - lo)) as f32, v.roundness];
+            rows[4] = [
+                ((l + r) * 0.5) as f32,
+                ((t + b) * 0.5) as f32,
+                (2.0 / (r - l)) as f32,
+                (2.0 / (b - t)) as f32,
+            ];
+        }
+        rows
     }
 
+    /// Position-independent evaluation. Only valid without an active vignette;
+    /// use [`Self::pixel_at`] for image pixels.
+    ///
+    /// # Panics
+    /// Debug builds panic when a vignette is active.
     pub fn pixel(&self, pixel: [f32; 4]) -> [f32; 4] {
+        debug_assert!(
+            self.vignette.is_none(),
+            "the vignette needs a pixel position; use pixel_at"
+        );
         self.pixel_perturbed(pixel, [0.0; 3])
     }
+    /// Evaluate the pixel whose centre is at normalized source coordinates `uv`
+    /// (`(x + 0.5) / width`, `(y + 0.5) / height` in full-resolution pixels) of an
+    /// image of `frame` = `[width, height]` source pixels.
+    pub fn pixel_at(&self, pixel: [f32; 4], uv: [f32; 2], frame: [f32; 2]) -> [f32; 4] {
+        let rgba = self.pixel_perturbed(pixel, [0.0; 3]);
+        if self.vignette.is_none() {
+            return rgba;
+        }
+        let rgb = self.vignette_stage([rgba[0], rgba[1], rgba[2]], uv, frame);
+        [rgb[0], rgb[1], rgb[2], rgba[3]]
+    }
     /// `pixel` with every Oklab LMS cube root scaled by `1 + root_error[i]`;
-    /// conditioning tests only.
+    /// conditioning tests only. Skips the vignette.
     #[doc(hidden)]
     pub fn pixel_perturbed(&self, pixel: [f32; 4], root_error: [f32; 3]) -> [f32; 4] {
         let adjusted = self.adjust_perturbed(pixel, root_error);
@@ -209,6 +290,22 @@ impl BasicAdjustments {
             }
         }
     }
+    /// Vignette gain at `uv` of a `frame`-sized image, matching `vignette_gain` in
+    /// WGSL expression for expression. 1 at the crop centre for the default
+    /// midpoint; `1 + amount` at and beyond the end of the ramp.
+    pub fn vignette_gain(&self, uv: [f32; 2], frame: [f32; 2]) -> f32 {
+        let rows = self.finish_rows();
+        vignette_gain(rows[3], rows[4], uv, frame)
+    }
+    /// Vignette on straight linear Rec.2020: a pure gain, so hue and alpha are
+    /// unchanged. Nonfinite colors pass through, as in the LUT stage.
+    fn vignette_stage(&self, rgb: [f32; 3], uv: [f32; 2], frame: [f32; 2]) -> [f32; 3] {
+        if any_nonfinite3(rgb) {
+            return rgb;
+        }
+        let gain = self.vignette_gain(uv, frame);
+        rgb.map(|v| v * gain)
+    }
     /// Finishing LUT on straight linear Rec.2020, matching `lut_stage` in WGSL:
     /// encode in mirrored sRGB, clamp the lookup to the domain, interpolate
     /// tetrahedrally, then mix `e + strength * (lookup - clamped)` so values outside
@@ -217,7 +314,7 @@ impl BasicAdjustments {
         if any_nonfinite3(rgb) {
             return rgb;
         }
-        let [dmin, dmax, inv] = self.lut_rows();
+        let [dmin, dmax, inv, ..] = self.finish_rows();
         let encoded = rec2020_to_linear_srgb(rgb).map(linear_to_srgb);
         let v: [f32; 3] = std::array::from_fn(|c| encoded[c].max(dmin[c]).min(dmax[c]));
         let t = std::array::from_fn(|c| ((v[c] - dmin[c]) * inv[c]).clamp(0.0, 1.0));
@@ -292,10 +389,50 @@ impl BasicAdjustments {
         let scale = (1.0 + saturation) * (1.0 + vibrance * (1.0 - (chroma / 0.4).clamp(0.0, 1.0)));
         [l, a * scale, b * scale]
     }
-    /// Independent pixels are evaluated with rayon; alpha is copied unchanged.
-    pub fn apply(&self, pixels: &mut [[f32; 4]]) {
-        pixels.par_iter_mut().for_each(|p| *p = self.pixel(*p));
+    /// Evaluate a whole `width`-wide row-major image with rayon; alpha is copied
+    /// unchanged. Pixel positions come from the index, so the vignette renders.
+    ///
+    /// # Panics
+    /// Panics if `pixels.len()` is not a multiple of a nonzero `width`.
+    pub fn apply(&self, pixels: &mut [[f32; 4]], width: usize) {
+        assert!(width > 0 && pixels.len().is_multiple_of(width));
+        let height = pixels.len() / width;
+        let frame = [width as f32, height as f32];
+        pixels
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for (x, p) in row.iter_mut().enumerate() {
+                    *p = self.pixel_at(*p, pixel_uv(x as u32, y as u32, frame), frame);
+                }
+            });
     }
+}
+/// Normalized centre of integer source pixel `(x, y)` of a `frame`-sized image,
+/// computed exactly as the GPU paths do: `(f32(x) + 0.5) / width`.
+pub fn pixel_uv(x: u32, y: u32, frame: [f32; 2]) -> [f32; 2] {
+    [(x as f32 + 0.5) / frame[0], (y as f32 + 0.5) / frame[1]]
+}
+/// See [`BasicAdjustments::vignette_gain`]. `v` and `crop` are `finish_rows()`
+/// rows 3 and 4. Radius is 1 at the crop corners: an ellipse following the crop
+/// at roundness 0, a circle at +1 and a rounded square (max norm) at -1.
+fn vignette_gain(v: [f32; 4], crop: [f32; 4], uv: [f32; 2], frame: [f32; 2]) -> f32 {
+    let dx = (uv[0] - crop[0]) * crop[2];
+    let dy = (uv[1] - crop[1]) * crop[3];
+    // Crop aspect in pixels: half extents are 1 / crop.zw in normalized units.
+    let aspect = (crop[3] / crop[2]) * (frame[0] / frame[1]);
+    let ellipse = (dx * dx + dy * dy).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+    let ax = dx * aspect;
+    let circle = (ax * ax + dy * dy).sqrt() / (aspect * aspect + 1.0).sqrt();
+    let square = dx.abs().max(dy.abs());
+    let round = v[3];
+    let r = if round >= 0.0 {
+        ellipse + round * (circle - ellipse)
+    } else {
+        ellipse - round * (square - ellipse)
+    };
+    let t = ((r - v[1]) * v[2]).clamp(0.0, 1.0);
+    1.0 + v[0] * (t * t * (3.0 - 2.0 * t))
 }
 fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 {
     let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);

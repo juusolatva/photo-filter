@@ -2,7 +2,7 @@
 
 `filter-core` provides the initial Phase 1 model without GUI or GPU dependencies.
 The desktop app stores its adjustments in `EditState`; preview and export render
-calibration, the channel mixer and monochrome, basic tone, curves, the HSL mixer, vibrance, saturation, color grading and a Finishing `.cube` LUT. Other stored parameters and
+calibration, the channel mixer and monochrome, basic tone, curves, the HSL mixer, vibrance, saturation, color grading, a Finishing `.cube` LUT and the vignette. Other stored parameters (grain, detail) and
 custom nodes await their engine stages. The app supports preset file save/load and
 selective application. See [the pointwise renderer](pointwise.md).
 
@@ -218,8 +218,10 @@ and 2; a v1 file carrying a `cube` is rejected. An older build that only knows v
 rejects a v2 file with "unsupported preset schema version 2" instead of silently dropping
 the look. `EditState` serialization is otherwise unversioned and only presets write it.
 Applying a preset keeps the current `Arc` for an identical LUT, so it adds no upload.
-A Finishing section holding only a LUT is renderable; vignette or grain still make the section
-unsupported.
+A Finishing section holding a LUT and/or a vignette is renderable; nonzero grain still makes
+the section unsupported. The vignette keys existed in schema v1, so a vignette does not raise
+the schema version. Vignette values are validated (amount and roundness −1…+1, midpoint and
+feather 0…1); a file with values outside those ranges is rejected rather than rescaled.
 
 Each history step counts its LUT at about `6 N³` bytes without deduplicating shared payloads
 (about 216 KB at 33³, 1.65 MB at 65³), so a 65³ LUT leaves roughly 38 undo steps within the

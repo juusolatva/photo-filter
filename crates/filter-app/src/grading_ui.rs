@@ -173,7 +173,7 @@ fn slider(
         );
     }
     // Double-click returns a slider to zero.
-    let reset = response.double_clicked() && *value != 0.0;
+    let reset = crate::slider::double_clicked(ui, &response) && *value != 0.0;
     if reset {
         *value = 0.0;
     }
