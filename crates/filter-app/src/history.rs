@@ -1,23 +1,36 @@
 //! Bounded undo/redo of whole edit states. The app settles a step once each
 //! continuous gesture (slider drag, held key) ends, so one drag is one step.
-use filter_core::edit::EditState;
-use std::collections::VecDeque;
+use filter_core::{edit::EditState, lut::LutSlot};
+use std::collections::{HashMap, VecDeque};
 
 /// Retained undo plus redo steps, excluding the live edit.
 pub const MAX_STEPS: usize = 100;
 /// Estimated bytes of retained steps (see [`EditState::estimated_bytes`]).
 /// Ordinary edits are a few KiB; large opaque preset nodes can evict history.
+/// A LUT shared by several steps is counted once.
 pub const MAX_BYTES: usize = 64 << 20;
 
 struct Step {
     edit: EditState,
+    /// Estimated bytes excluding the shared LUT, which [`Step::lut`] reports.
     bytes: usize,
 }
 impl Step {
     fn new(edit: EditState) -> Self {
         Self {
-            bytes: edit.estimated_bytes(),
+            bytes: edit.estimated_bytes() - edit.finishing.lut.estimated_bytes(),
             edit,
+        }
+    }
+    /// The LUT's identity and estimated bytes. The step holds the `Arc`, so the
+    /// address stays unique while the step is retained.
+    fn lut(&self) -> Option<(usize, usize)> {
+        match &self.edit.finishing.lut {
+            LutSlot::None => None,
+            LutSlot::Cube(lut) => Some((
+                std::sync::Arc::as_ptr(lut) as usize,
+                self.edit.finishing.lut.estimated_bytes(),
+            )),
         }
     }
 }
@@ -29,6 +42,8 @@ pub struct History {
     /// Next redo at the back, furthest at the front.
     redo: VecDeque<Step>,
     bytes: usize,
+    /// Retained steps per distinct LUT, so shared LUT bytes count once.
+    luts: HashMap<usize, usize>,
 }
 impl History {
     pub fn new(edit: &EditState) -> Self {
@@ -37,6 +52,7 @@ impl History {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             bytes: 0,
+            luts: HashMap::new(),
         }
     }
     pub fn can_undo(&self) -> bool {
@@ -52,11 +68,11 @@ impl History {
             return false;
         }
         let previous = std::mem::replace(&mut self.settled, Step::new(current.clone()));
-        self.bytes += previous.bytes;
+        self.retain(&previous);
         self.undo.push_back(previous);
-        self.redo
-            .drain(..)
-            .for_each(|step| self.bytes -= step.bytes);
+        for step in std::mem::take(&mut self.redo) {
+            self.release(&step);
+        }
         self.trim();
         true
     }
@@ -64,21 +80,21 @@ impl History {
     pub fn undo(&mut self, current: &EditState) -> Option<EditState> {
         self.commit(current);
         let step = self.undo.pop_back()?;
-        self.bytes -= step.bytes;
+        self.release(&step);
         Some(self.swap(step, |history, live| history.redo.push_back(live)))
     }
     /// Return the next undone edit. An unrecorded change discards redo first.
     pub fn redo(&mut self, current: &EditState) -> Option<EditState> {
         self.commit(current);
         let step = self.redo.pop_back()?;
-        self.bytes -= step.bytes;
+        self.release(&step);
         Some(self.swap(step, |history, live| history.undo.push_back(live)))
     }
     /// Make `step` the settled edit, retaining the old one through `keep`.
     fn swap(&mut self, step: Step, keep: impl FnOnce(&mut Self, Step)) -> EditState {
         let edit = step.edit.clone();
         let live = std::mem::replace(&mut self.settled, step);
-        self.bytes += live.bytes;
+        self.retain(&live);
         keep(self, live);
         self.trim();
         edit
@@ -90,7 +106,30 @@ impl History {
             let Some(step) = self.undo.pop_front().or_else(|| self.redo.pop_front()) else {
                 break;
             };
-            self.bytes -= step.bytes;
+            self.release(&step);
+        }
+    }
+    /// Count a step entering the undo or redo stack.
+    fn retain(&mut self, step: &Step) {
+        self.bytes += step.bytes;
+        if let Some((id, bytes)) = step.lut() {
+            let count = self.luts.entry(id).or_insert(0);
+            if *count == 0 {
+                self.bytes += bytes;
+            }
+            *count += 1;
+        }
+    }
+    /// Uncount a step leaving the undo or redo stack.
+    fn release(&mut self, step: &Step) {
+        self.bytes -= step.bytes;
+        if let Some((id, bytes)) = step.lut() {
+            let count = self.luts.get_mut(&id).expect("retained LUT is counted");
+            *count -= 1;
+            if *count == 0 {
+                self.luts.remove(&id);
+                self.bytes -= bytes;
+            }
         }
     }
     #[cfg(test)]

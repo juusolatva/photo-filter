@@ -129,6 +129,23 @@ fn renderer_rejects_invalid_controls_and_unimplemented_active_effects() {
 }
 
 #[test]
+fn inactive_sharpening_and_grain_parameters_are_inert() {
+    let mut edit = EditState::default();
+    edit.detail.sharpening_radius = 2.0;
+    edit.detail.sharpening_threshold = 0.3;
+    edit.finishing.grain_size = 3.0;
+    edit.finishing.grain_roughness = 0.9;
+    let adjustments = BasicAdjustments::new(&edit).expect("inactive parameters render");
+    assert!(adjustments.is_neutral());
+    let mut sharpened = edit.clone();
+    sharpened.detail.sharpening_amount = 0.5;
+    assert!(BasicAdjustments::new(&sharpened).is_err());
+    let mut grainy = edit;
+    grainy.finishing.grain_amount = 0.5;
+    assert!(BasicAdjustments::new(&grainy).is_err());
+}
+
+#[test]
 fn tone_curves_render_between_tone_and_color() {
     use filter_core::color::{linear_srgb_to_rec2020, rec2020_to_oklab};
     let mut edit = EditState::default();

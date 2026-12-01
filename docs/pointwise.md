@@ -40,7 +40,6 @@ let settings = BasicAdjustments::new(&edit)?;
 let adjusted = settings.pixel([0.1, 0.2, 0.3, 0.5]); // straight linear Rec.2020
 // With a vignette, pass the pixel centre in normalized source coordinates and the
 // source size: `settings.pixel_at(rgba, pixel_uv(x, y, [w, h]), [w, h])`.
-# Ok::<(), filter_core::edit::ModelError>(())
 ```
 
 Exposure accepts −5…+5 EV. All other implemented controls, including every HSL band

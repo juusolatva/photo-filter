@@ -13,7 +13,7 @@ use crate::{
         rec2020_to_oklab_perturbed, relative_white_balance, srgb_to_linear, transform,
     },
     curve::CurveLut,
-    edit::{Calibration, Curves, EditState, ModelError, Tone},
+    edit::{Calibration, Curves, Detail, EditState, ModelError, Tone},
     grading::{self, GRADE_ROWS, HSL_ROWS},
     lut::{CubeLut, LutSlot, any_nonfinite3},
 };
@@ -97,8 +97,20 @@ impl BasicAdjustments {
         unsupported.color.scalars.grading_balance = 0.0;
         unsupported.color.scalars.channel_mixer = EditState::default().color.scalars.channel_mixer;
         unsupported.color.scalars.monochrome = false;
-        // The LUT and vignette render (see `finish_rows`); grain stays rejected.
+        // Sub-parameters of an inactive effect are inert, so they don't make an
+        // edit unrenderable. Active sharpening (and other detail) stays rejected.
+        if edit.detail.sharpening_amount == 0.0 {
+            let neutral = Detail::default();
+            unsupported.detail.sharpening_radius = neutral.sharpening_radius;
+            unsupported.detail.sharpening_threshold = neutral.sharpening_threshold;
+        }
+        // The LUT and vignette render (see `finish_rows`); nonzero grain stays
+        // rejected.
         let neutral = EditState::default().finishing;
+        if edit.finishing.grain_amount == 0.0 {
+            unsupported.finishing.grain_size = neutral.grain_size;
+            unsupported.finishing.grain_roughness = neutral.grain_roughness;
+        }
         unsupported.finishing.lut = LutSlot::None;
         unsupported.finishing.lut_strength = neutral.lut_strength;
         unsupported.finishing.vignette_amount = neutral.vignette_amount;

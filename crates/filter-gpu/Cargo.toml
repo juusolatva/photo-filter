@@ -3,6 +3,7 @@ name = "filter-gpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 filter-core.workspace = true
@@ -12,4 +13,4 @@ bytemuck.workspace = true
 half.workspace = true
 
 [dev-dependencies]
-pollster = "1"
+pollster.workspace = true

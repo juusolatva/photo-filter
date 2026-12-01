@@ -16,6 +16,11 @@ fn percent_text_round_trips_and_clamps() {
     assert_eq!(percent(-1.0), "-100");
     assert_eq!(parse_percent(" 50 "), Some(0.5));
     assert_eq!(parse_percent("-250"), Some(-1.0));
+    assert_eq!(
+        parse_percent("-50%"),
+        Some(-0.5),
+        "a trailing % is accepted"
+    );
     assert_eq!(parse_percent("abc"), None);
     assert_eq!(parse_percent("inf"), None);
 }

@@ -112,3 +112,18 @@ fn p3_red_stays_outside_srgb() {
     assert!(srgb[0] > 1.1 && srgb[1] < 0.0);
     assert!(p[..3].iter().all(|x| *x >= -0.002), "{p:?}");
 }
+
+#[test]
+#[cfg(unix)]
+fn decode_rejects_directories_devices_and_named_pipes_without_waiting() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe.png");
+    let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a valid nul-terminated pathname, used only by mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    for path in [dir.path(), std::path::Path::new("/dev/null"), &fifo] {
+        let error = decode(path).err().expect("special file rejected");
+        assert!(error.to_string().contains("regular file"), "{error:#}");
+    }
+}

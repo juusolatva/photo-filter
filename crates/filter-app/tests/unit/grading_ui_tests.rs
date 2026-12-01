@@ -26,6 +26,7 @@ fn chroma_text_is_percent_clamped_to_the_range() {
     assert_eq!(parse_chroma("-5"), Some(0.0));
     assert_eq!(parse_chroma("500"), Some(1.0));
     assert_eq!(parse_chroma("inf"), None);
+    assert_eq!(parse_chroma("40%"), Some(0.4));
 }
 #[test]
 fn wheel_activity_includes_hue_alone() {

@@ -39,11 +39,7 @@ pub fn chroma_text(value: f64) -> String {
 }
 /// Typed chroma percent back to 0..1.
 pub fn parse_chroma(text: &str) -> Option<f64> {
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0))
+    crate::slider::parse_percent(text, 0.0, 1.0)
 }
 fn parse_signed(text: &str) -> Option<f64> {
     crate::mixer_ui::parse_percent(text)

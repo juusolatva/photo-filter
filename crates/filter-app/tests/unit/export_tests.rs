@@ -215,6 +215,44 @@ fn export_uses_creation_defaults_and_preserves_existing_unix_mode() {
 }
 
 #[test]
+#[cfg(unix)]
+fn export_through_a_link_updates_its_target_and_rejects_broken_links() {
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("target.png");
+    std::fs::write(&target, b"old").unwrap();
+    let link = directory.path().join("link.png");
+    symlink("target.png", &link).unwrap();
+    let cancel = AtomicBool::new(false);
+    publish_export(&link, &cancel, |file| {
+        file.write_all(b"new")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("target.png")
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    let broken = directory.path().join("broken.png");
+    symlink("missing.png", &broken).unwrap();
+    assert!(
+        publish_export(&broken, &cancel, |file| {
+            file.write_all(b"new")?;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(
+        std::fs::symlink_metadata(&broken)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!directory.path().join("missing.png").exists());
+}
+
+#[test]
 fn failed_or_cancelled_export_preserves_destination_and_cleans_temp_file() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("edited.png");

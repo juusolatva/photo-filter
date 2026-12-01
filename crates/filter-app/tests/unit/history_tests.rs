@@ -161,12 +161,53 @@ fn a_hundred_steps_with_one_65_cubed_lut_stay_within_budget_and_keep_the_lut_ste
     }
     let (undo, redo, bytes) = history.retained();
     assert!(bytes <= MAX_BYTES, "{bytes}");
-    assert!(undo > 0 && undo <= MAX_STEPS && redo == 0);
-    // LUT steps are retained (the oldest are evicted by the byte budget), and
-    // undo then redo walks through them.
+    // The shared LUT counts once, so it does not evict ordinary steps.
+    assert_eq!((undo, redo), (MAX_STEPS, 0));
+    let lut_bytes = LutSlot::Cube(lut.clone()).estimated_bytes();
+    assert!(bytes < 2 * lut_bytes, "{bytes}");
+    // Undo then redo walks through the LUT steps.
     let mut live = history.undo(&edit).unwrap();
     assert_eq!(live.finishing.lut, LutSlot::Cube(lut.clone()));
     assert!(live.calibration.exposure < edit.calibration.exposure);
     live = history.redo(&live).unwrap();
     assert_eq!(live, edit);
+}
+
+#[test]
+fn distinct_luts_count_separately_and_release_with_their_steps() {
+    use filter_core::lut::{CubeLut, LutSlot};
+    let n = 65;
+    let mut edit = EditState::default();
+    let mut history = History::new(&edit);
+    let make_lut = |i: usize| {
+        let texels = vec![0u16; 3 * n * n * n];
+        let lut = CubeLut::new(n, &format!("lut {i}"), [0.0; 3], [1.0; 3], texels).unwrap();
+        LutSlot::Cube(std::sync::Arc::new(lut))
+    };
+    for i in 1..=60 {
+        edit.finishing.lut = make_lut(i);
+        assert!(history.commit(&edit));
+    }
+    // Each distinct 65^3 LUT costs ~1.65 MiB, so the byte budget evicts steps.
+    let (undo, _, bytes) = history.retained();
+    assert!(undo < 60 && bytes <= MAX_BYTES, "{undo} {bytes}");
+    // Undoing to the oldest retained step and redoing back keeps the count exact.
+    let mut live = edit.clone();
+    while let Some(previous) = history.undo(&live) {
+        live = previous;
+    }
+    while let Some(next) = history.redo(&live) {
+        live = next;
+    }
+    assert_eq!(live, edit);
+    assert_eq!(history.retained().2, bytes);
+    // A new step after two undos discards both redo steps, leaving one step
+    // (and one distinct LUT) fewer retained.
+    live = history.undo(&live).unwrap();
+    history.undo(&live).unwrap();
+    edit.calibration.exposure = 1.0;
+    history.commit(&edit);
+    let mut dropped = EditState::default();
+    dropped.finishing.lut = make_lut(59);
+    assert_eq!(history.retained().2, bytes - dropped.estimated_bytes());
 }

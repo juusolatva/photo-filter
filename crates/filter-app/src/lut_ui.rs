@@ -165,13 +165,7 @@ pub fn percent(value: f64) -> String {
 }
 /// Typed percent back to a 0..1 strength, limited to the slider range.
 pub fn parse_percent(text: &str) -> Option<f64> {
-    text.trim()
-        .trim_end_matches('%')
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(|v| (v / 100.0).clamp(0.0, 1.0))
+    crate::slider::parse_percent(text, 0.0, 1.0)
 }
 
 fn strength_slider(ui: &mut egui::Ui, strength: &mut f32) -> bool {

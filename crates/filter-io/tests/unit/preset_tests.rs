@@ -1,5 +1,6 @@
-use super::{File, MAX_PRESET_BYTES, Preset, read, write};
+use super::{MAX_PRESET_BYTES, Preset, read, write};
 use filter_core::{edit::EditState, preset::Sections};
+use std::fs::File;
 #[cfg(unix)]
 use std::path::Path;
 
