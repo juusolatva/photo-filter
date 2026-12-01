@@ -196,33 +196,27 @@ fn prepare_apply(
     // An identical LUT keeps its `Arc`: no undo step, no GPU upload.
     next.finishing.lut = std::mem::take(&mut next.finishing.lut).interned(&edit.finishing.lut);
     // Keep the currently rendered edit intact if the selected effects cannot run.
-    BasicAdjustments::new(&next).map_err(|_| {
+    BasicAdjustments::new(&next).map_err(|error| {
+        let unsupported = BasicAdjustments::unsupported(&next);
+        if !unsupported.any() {
+            return error;
+        }
         ModelError(format!(
             "selected effects cannot be rendered yet ({}). Deselect unsupported sections and try again",
-            unsupported_sections(&next)
+            section_names(unsupported)
         ))
     })?;
     Ok(next)
 }
 
-fn unsupported_sections(edit: &EditState) -> String {
-    let mut names = Vec::new();
-    // Both this diagnostic and the checkboxes use the same exhaustive section list.
-    for index in 0..section_entries(&mut Sections::default()).len() {
-        let mut sections = Sections::default();
-        let entries = section_entries(&mut sections);
-        let (name, selected) = entries.into_iter().nth(index).expect("section index");
-        *selected = true;
-        let mut section = EditState::default();
-        if section
-            .apply(&PresetPatch::from_edit(edit, &sections), &sections)
-            .is_ok()
-            && BasicAdjustments::new(&section).is_err()
-        {
-            names.push(name);
-        }
-    }
-    names.join(", ")
+/// Names of the selected sections, in the checkbox order.
+fn section_names(mut sections: Sections) -> String {
+    section_entries(&mut sections)
+        .into_iter()
+        .filter(|(_, selected)| **selected)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn capture(

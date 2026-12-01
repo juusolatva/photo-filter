@@ -13,9 +13,10 @@ use crate::{
         rec2020_to_oklab_perturbed, relative_white_balance, srgb_to_linear, transform,
     },
     curve::CurveLut,
-    edit::{Calibration, Curves, Detail, EditState, ModelError, Tone},
+    edit::{EditState, ModelError},
     grading::{self, GRADE_ROWS, HSL_ROWS},
-    lut::{CubeLut, LutSlot, any_nonfinite3},
+    lut::{CubeLut, any_nonfinite3},
+    preset::Sections,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -79,48 +80,32 @@ impl Default for BasicAdjustments {
     }
 }
 impl BasicAdjustments {
+    /// Edit sections holding active effects this renderer does not implement yet
+    /// (clarity, defringe, detail, grain, enabled custom-stack nodes). Parameters
+    /// of an inactive effect (sharpening radius at amount 0, grain size at amount 0)
+    /// are inert. Calibration and curves always render. Allocation-free.
+    pub fn unsupported(edit: &EditState) -> Sections {
+        let detail = &edit.detail;
+        Sections {
+            tone: edit.tone.clarity != 0.0,
+            color: edit.color.scalars.defringe != 0.0,
+            detail: detail.lateral_ca != [0.0; 2]
+                || detail.noise_reduction != 0.0
+                || detail.sharpening_amount != 0.0,
+            finishing: edit.finishing.grain_amount != 0.0,
+            custom_stack: edit
+                .custom_stack
+                .iter()
+                .any(|n| n.effective_enabled() && n.opacity > 0.0),
+            ..Sections::NONE
+        }
+    }
     /// Compile only the basic stages. Reject active effects not implemented by this
-    /// renderer rather than silently dropping them. Opaque unknown nodes stay muted.
+    /// renderer rather than silently dropping them (see [`Self::unsupported`]).
+    /// Opaque unknown nodes stay muted.
     pub fn new(edit: &EditState) -> Result<Self, ModelError> {
         edit.validate()?;
-        let mut unsupported = edit.clone();
-        unsupported.calibration = Calibration::default();
-        unsupported.tone = Tone {
-            clarity: edit.tone.clarity,
-            ..Default::default()
-        };
-        unsupported.curves = Curves::default();
-        unsupported.color.scalars.vibrance = 0.0;
-        unsupported.color.scalars.saturation = 0.0;
-        unsupported.color.hsl = Default::default();
-        unsupported.color.grading = Default::default();
-        unsupported.color.scalars.grading_balance = 0.0;
-        unsupported.color.scalars.channel_mixer = EditState::default().color.scalars.channel_mixer;
-        unsupported.color.scalars.monochrome = false;
-        // Sub-parameters of an inactive effect are inert, so they don't make an
-        // edit unrenderable. Active sharpening (and other detail) stays rejected.
-        if edit.detail.sharpening_amount == 0.0 {
-            let neutral = Detail::default();
-            unsupported.detail.sharpening_radius = neutral.sharpening_radius;
-            unsupported.detail.sharpening_threshold = neutral.sharpening_threshold;
-        }
-        // The LUT and vignette render (see `finish_rows`); nonzero grain stays
-        // rejected.
-        let neutral = EditState::default().finishing;
-        if edit.finishing.grain_amount == 0.0 {
-            unsupported.finishing.grain_size = neutral.grain_size;
-            unsupported.finishing.grain_roughness = neutral.grain_roughness;
-        }
-        unsupported.finishing.lut = LutSlot::None;
-        unsupported.finishing.lut_strength = neutral.lut_strength;
-        unsupported.finishing.vignette_amount = neutral.vignette_amount;
-        unsupported.finishing.vignette_midpoint = neutral.vignette_midpoint;
-        unsupported.finishing.vignette_roundness = neutral.vignette_roundness;
-        unsupported.finishing.vignette_feather = neutral.vignette_feather;
-        unsupported
-            .custom_stack
-            .retain(|n| n.effective_enabled() && n.opacity > 0.0);
-        if unsupported != EditState::default() {
+        if Self::unsupported(edit).any() {
             return Err(ModelError(
                 "edit contains effects outside the basic renderer".into(),
             ));
