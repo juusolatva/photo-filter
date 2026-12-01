@@ -132,9 +132,12 @@ jobs:
       # Include the software-GPU regressions so GPU code is measured; they fail
       # rather than skip without lavapipe. The large-image export regression
       # stays in the test matrix because instrumentation makes it too slow.
+      # Keep workspace code unoptimized for line-accurate coverage; the test
+      # profile otherwise uses opt-level 1 (dependencies stay optimized).
       - name: Generate coverage report
         env:
           WGPU_BACKEND: vulkan
+          CARGO_PROFILE_TEST_OPT_LEVEL: "0"
         run: >-
           cargo llvm-cov --workspace --all-features --locked --lcov --output-path lcov.info
           -- --include-ignored --skip large_image_exports --test-threads=1

@@ -32,3 +32,16 @@ uuid = { version = "1", features = ["serde", "v4"] }
 rayon = "1.11"
 libc = "0.2"
 kamadak-exif = "0.6.1"
+
+# Tests process 36.6MP images on software GPUs. Optimize test builds while
+# keeping debug assertions and overflow checks; `cargo run`/`cargo build` keep
+# unoptimized workspace code for debugging. Dependencies are optimized in both
+# profiles so their artifacts are shared.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 1
+
+[profile.test.package."*"]
+opt-level = 2

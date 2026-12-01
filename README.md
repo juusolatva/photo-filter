@@ -197,8 +197,8 @@ cargo test -p filter-gpu --tests --locked -- --ignored
 cargo test -p filter-app --locked image_exports_render -- --ignored
 # Headless app shell: whole-window egui frames with queued input; needs a software adapter:
 cargo test -p filter-app --locked app::tests -- --ignored
-# >36MP export regression; requires roughly 800 MiB RAM.
-# Debug builds can take several minutes:
+# >36MP export regression; requires roughly 800 MiB RAM. Test builds use
+# opt-level 1 (dependencies 2) with debug assertions on, so it takes a minute or two:
 cargo test -p filter-app --locked large_image_exports -- --ignored --nocapture
 ```
 
