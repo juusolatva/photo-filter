@@ -92,7 +92,7 @@ struct TiledLut {
     lut: Arc<CubeLut>,
     view: wgpu::TextureView,
 }
-pub struct TiledExposure {
+pub struct TiledRenderer {
     pipeline: wgpu::ComputePipeline,
     /// Bound when no LUT is active; its contents are never read.
     dummy_lut: wgpu::TextureView,
@@ -100,11 +100,11 @@ pub struct TiledExposure {
     lut: Mutex<Option<TiledLut>>,
     lut_uploads: AtomicU64,
 }
-impl TiledExposure {
+impl TiledRenderer {
     pub fn new(device: &wgpu::Device) -> Self {
-        let shader = super::exposure_shader(device, include_str!("tiled.wgsl"));
+        let shader = super::pipeline_shader(device, include_str!("tiled.wgsl"));
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("working-space tiled exposure"),
+            label: Some("working-space tiled pipeline"),
             layout: None,
             module: &shader,
             entry_point: Some("main"),
@@ -261,7 +261,7 @@ impl TiledExposure {
             source.height(),
         ]));
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tile exposure and global region"),
+            label: Some("tile parameters and global region"),
             contents: &params,
             usage: wgpu::BufferUsages::UNIFORM,
         });

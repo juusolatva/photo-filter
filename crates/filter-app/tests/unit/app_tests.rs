@@ -71,7 +71,7 @@ impl Window {
     fn new(path: Option<PathBuf>) -> Self {
         let ctx = egui::Context::default();
         let rs = render_state();
-        let app = PhotoApp::with_render_state(&ctx, &rs, path);
+        let app = PhotoApp::with_render_state(&ctx, &rs, path).unwrap();
         Self {
             ctx,
             rs,

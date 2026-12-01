@@ -21,12 +21,12 @@ both viewport and tile shaders. `filter-core::cpu_eval::BasicAdjustments` compil
 an immutable validated snapshot and provides `pixel_at` (a pixel with its position),
 `pixel` (position-free edits only; debug builds assert no vignette) and rayon-backed
 `apply` for CPU probes, future LUT baking and parity tests. GPU matrices and scalar uniforms
-come from that same snapshot. The existing `ExposureRenderer` / `TiledExposure`
-type names and exposure-only methods remain available; the new
-`frame_region_adjusted` / `submit_adjusted` methods accept the full snapshot. Exposure-only methods now enforce the same
-finite −5…+5 EV contract as `EditState`: tile submission returns an error outside
-that range, while viewport helpers panic (documented in their API). Validate
-untrusted input with `BasicAdjustments::exposure` before rendering.
+come from that same snapshot. `ViewportRenderer::frame_region_adjusted` and
+`TiledRenderer::submit_adjusted` take the full snapshot. The exposure-only
+`TiledRenderer::submit` enforces the same finite −5…+5 EV contract as `EditState`
+and returns an error outside that range; validate untrusted input with
+`BasicAdjustments::exposure` before rendering. `ViewportRenderer::new` and `upload`
+return errors (device limits, oversized textures) rather than panicking.
 
 ```rust
 use filter_core::{cpu_eval::BasicAdjustments, edit::EditState};
@@ -378,7 +378,7 @@ use separate Oklab round trips on either side of the curve stage.
 
 The viewport, region tiles, export tiles, histogram and cursor probe bind the same
 16,416-byte `ToneCurves` uniform layout. Viewport frames share one table per
-renderer (`ExposureRenderer::set_curves`, called from the paint callback), so
+renderer (`ViewportRenderer::set_adjustments`, called from the paint callback), so
 per-tile uniforms stay small. Other paths write their own table before each
 submission.
 
@@ -442,7 +442,8 @@ domain minimum and strength, domain maximum and an active flag, reciprocal width
 `lut_stage`. The viewport, histogram and probe each own one fixed 65^3 texture and params
 buffer, so their bind groups never go stale and a smaller LUT uploads into a sub-extent.
 Tiled export creates one exactly sized texture per distinct LUT and a 1x1x1 dummy when none
-is active. `set_lut` always writes the 80 bytes (including the vignette rows), and uploads the lattice only for a
+is active. `ViewportRenderer::set_adjustments` writes the curve tables and always writes the 80
+bytes (including the vignette rows), so the curves, LUT and vignette cannot be set apart; it uploads the lattice only for a
 different lattice, so a strength drag never re-uploads. The upload is a queue write; there is
 no polling or readback. A size above the device 3D texture limit returns an error and the
 viewport then renders without the LUT.

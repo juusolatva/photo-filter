@@ -46,7 +46,7 @@ fn a_lattice_above_a_faked_texture_limit_errors_without_uploading() {
             .expect("software adapter required");
         adapter.request_device(&Default::default()).await.unwrap()
     });
-    let mut gpu = LutGpu::new(&device, "test LUT").unwrap();
+    let mut gpu = FinishingGpu::new(&device, "test LUT").unwrap();
     gpu.set_max_dimension(16);
     assert!(gpu.set(&queue, &adjustments(17)).is_err());
     assert_eq!(gpu.uploads(), 0);

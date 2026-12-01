@@ -14,6 +14,7 @@ use crate::preview::{PreviewCallback, RegionPreview, needs_regions};
 use crate::probe_ui::{ProbeUi, source_pixel};
 use crate::resize::ExportResize;
 use crate::view::{Placement, ViewInput, ViewState};
+use anyhow::Context as _;
 use eframe::egui;
 use filter_core::{
     ImageBuffer,
@@ -21,7 +22,7 @@ use filter_core::{
     edit::{EditState, ModelError},
     preset::Preset,
 };
-use filter_gpu::{ExposureFrame, ExposureRenderer, ExposureUpdates, SourceTexture};
+use filter_gpu::{FrameUpdates, SourceTexture, ViewportFrame, ViewportRenderer};
 use filter_io::DecodedImage;
 use std::{
     path::PathBuf,
@@ -60,10 +61,10 @@ struct ExportRequest {
 
 /// Viewport rendering state for the current proxy and full-resolution tiles.
 struct Preview {
-    renderer: Arc<ExposureRenderer>,
+    renderer: Arc<ViewportRenderer>,
     texture: Option<SourceTexture>,
-    frame: Option<ExposureFrame>,
-    updates: ExposureUpdates,
+    frame: Option<ViewportFrame>,
+    updates: FrameUpdates,
     regions: RegionPreview,
     proxy_scale: f32,
     /// Physical x left of which the original is shown; see `Compare`.
@@ -72,22 +73,24 @@ struct Preview {
     clipping: ClippingOverlay,
 }
 impl Preview {
-    /// Upload a new proxy and drop every frame/tile tied to the old image.
+    /// Upload a new proxy and drop every frame/tile tied to the old image. A
+    /// failed upload leaves the previous image in place.
     fn replace_source(
         &mut self,
         rs: &egui_wgpu::RenderState,
         source: &ImageBuffer,
         proxy: &ImageBuffer,
-    ) {
+    ) -> anyhow::Result<()> {
+        let texture = self
+            .renderer
+            .upload(&rs.device, &rs.queue, proxy)?
+            .with_source_size(source.width(), source.height());
         self.regions.reset();
         self.frame = None;
         self.proxy_scale = (proxy.width() as f32 / source.width() as f32)
             .min(proxy.height() as f32 / source.height() as f32);
-        self.texture = Some(
-            self.renderer
-                .upload(&rs.device, &rs.queue, proxy)
-                .with_source_size(source.width(), source.height()),
-        );
+        self.texture = Some(texture);
+        Ok(())
     }
 
     /// Paint the proxy, plus refined full-resolution tiles at high zoom.
@@ -262,11 +265,11 @@ pub struct PhotoApp {
     export_resize: ExportResize,
 }
 impl PhotoApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> anyhow::Result<Self> {
         let rs = cc
             .wgpu_render_state
             .as_ref()
-            .expect("wgpu renderer configured");
+            .context("The wgpu renderer is not available")?;
         Self::with_render_state(&cc.egui_ctx, rs, path)
     }
     /// Construct against an existing context and device; tests use a headless
@@ -275,8 +278,11 @@ impl PhotoApp {
         egui_ctx: &egui::Context,
         rs: &egui_wgpu::RenderState,
         path: Option<PathBuf>,
-    ) -> Self {
-        let renderer = Arc::new(ExposureRenderer::new(&rs.device, rs.target_format));
+    ) -> anyhow::Result<Self> {
+        let renderer = Arc::new(
+            ViewportRenderer::new(&rs.device, rs.target_format)
+                .context("Could not create the viewport renderer")?,
+        );
         let regions = RegionPreview::new(
             renderer.clone(),
             rs.device.clone(),
@@ -313,7 +319,7 @@ impl PhotoApp {
                 renderer,
                 texture: None,
                 frame: None,
-                updates: ExposureUpdates::new(&rs.device, &rs.queue),
+                updates: FrameUpdates::new(&rs.device, &rs.queue),
                 regions,
                 proxy_scale: 1.0,
                 before_until: 0.0,
@@ -356,7 +362,7 @@ impl PhotoApp {
         if let Some(path) = path {
             app.open(path);
         }
-        app
+        Ok(app)
     }
     /// Edit replacement refreshes the immutable renderer snapshot.
     fn replace_edit(&mut self, edit: EditState) {
@@ -644,7 +650,10 @@ impl PhotoApp {
         source: Arc<DecodedImage>,
         proxy: &ImageBuffer,
     ) {
-        self.preview.replace_source(rs, &source.buffer, proxy);
+        if let Err(error) = self.preview.replace_source(rs, &source.buffer, proxy) {
+            self.status = format!("Could not open {}: {error:#}", path.display());
+            return;
+        }
         self.histogram.reset();
         self.probe.reset();
         self.status = format!(

@@ -21,7 +21,7 @@ pub struct GpuHistogram {
     pipeline: wgpu::ComputePipeline,
     params: wgpu::Buffer,
     curves: wgpu::Buffer,
-    lut: crate::lut::LutGpu,
+    lut: crate::lut::FinishingGpu,
     counters: wgpu::Buffer,
     bindings: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     readback: Readback<Job>,
@@ -39,7 +39,7 @@ impl GpuHistogram {
             "Device limits cannot support the preview histogram"
         );
         super::ensure_curve_limits(device)?;
-        let shader = super::exposure_shader(device, include_str!("histogram.wgsl"));
+        let shader = super::pipeline_shader(device, include_str!("histogram.wgsl"));
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("edited preview histogram"),
             layout: None,
@@ -65,7 +65,7 @@ impl GpuHistogram {
             pipeline,
             params,
             curves: super::curve_buffer(device, "histogram tone curves"),
-            lut: crate::lut::LutGpu::new(device, "histogram LUT")?,
+            lut: crate::lut::FinishingGpu::new(device, "histogram LUT")?,
             counters,
             bindings: None,
             readback: Readback::new(device, "Histogram", BYTES),

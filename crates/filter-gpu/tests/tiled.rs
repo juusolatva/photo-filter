@@ -1,6 +1,6 @@
 //! Explicit software-GPU checks: cargo test -p filter-gpu --test tiled -- --ignored
 use filter_core::ImageBuffer;
-use filter_gpu::{TilePlan, TiledExposure};
+use filter_gpu::{TilePlan, TiledRenderer};
 use half::f16;
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ fn tiles_match_untiled_and_cpu_with_straight_alpha_and_unaligned_edges() {
                 .collect(),
         )
         .unwrap();
-        let renderer = TiledExposure::new(&device);
+        let renderer = TiledRenderer::new(&device);
         for ev in [-2.0_f32, 0.0, 1.0] {
             let mut reference = None;
             for edge in [w, 17] {

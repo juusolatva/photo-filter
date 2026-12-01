@@ -1,6 +1,6 @@
 use super::{
-    Arc, BasicAdjustments, CACHE_BYTES, CACHE_TILES, DecodedImage, ExposureFrame, ExposureRenderer,
-    ExposureUpdates, RegionPreview, Request, TILE_EDGE, Tile, egui, mpsc, needs_regions,
+    Arc, BasicAdjustments, CACHE_BYTES, CACHE_TILES, DecodedImage, FrameUpdates, RegionPreview,
+    Request, TILE_EDGE, Tile, ViewportFrame, ViewportRenderer, egui, mpsc, needs_regions,
     pixel_aligned, visible_tiles, with_border,
 };
 use filter_core::ImageBuffer;
@@ -120,13 +120,13 @@ fn source(width: u32, height: u32, reverse: bool) -> Arc<DecodedImage> {
 
 fn refined(
     regions: &mut RegionPreview,
-    renderer: &ExposureRenderer,
+    renderer: &ViewportRenderer,
     device: &wgpu::Device,
-    updates: &mut ExposureUpdates,
+    updates: &mut FrameUpdates,
     source: &Arc<DecodedImage>,
     visible: egui::Rect,
     settings: &BasicAdjustments,
-) -> Vec<ExposureFrame> {
+) -> Vec<ViewportFrame> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let frames = regions.frames(renderer, device, updates, source, visible, settings);
@@ -152,13 +152,13 @@ fn refined(
 }
 
 fn render(
-    renderer: &ExposureRenderer,
+    renderer: &ViewportRenderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     format: wgpu::TextureFormat,
     size: (u32, u32),
     origin: (u32, u32),
-    frames: &[ExposureFrame],
+    frames: &[ViewportFrame],
 ) -> Vec<u8> {
     renderer.set_viewport(
         queue,
@@ -260,7 +260,7 @@ fn render(
 }
 
 fn check_tile_failure_recovery(
-    renderer: &Arc<ExposureRenderer>,
+    renderer: &Arc<ViewportRenderer>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) {
@@ -280,7 +280,7 @@ fn check_tile_failure_recovery(
     let image = source(33, 17, false);
     let visible = rect(0.0, 0.0, 33.0, 17.0);
     let settings = BasicAdjustments::default();
-    let mut updates = ExposureUpdates::new(device, queue);
+    let mut updates = FrameUpdates::new(device, queue);
     let complete = |job: Request| {
         let texture = renderer
             .upload_region(device, queue, &job.source.buffer, job.border)
@@ -362,7 +362,7 @@ fn check_tile_failure_recovery(
 struct Harness {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: Arc<ExposureRenderer>,
+    renderer: Arc<ViewportRenderer>,
     format: wgpu::TextureFormat,
 }
 impl Harness {
@@ -370,7 +370,7 @@ impl Harness {
         Self {
             device: device.clone(),
             queue: queue.clone(),
-            renderer: Arc::new(ExposureRenderer::new(device, format)),
+            renderer: Arc::new(ViewportRenderer::new(device, format).unwrap()),
             format,
         }
     }
@@ -382,17 +382,17 @@ impl Harness {
             egui::Context::default(),
         )
     }
-    fn updates(&self) -> ExposureUpdates {
-        ExposureUpdates::new(&self.device, &self.queue)
+    fn updates(&self) -> FrameUpdates {
+        FrameUpdates::new(&self.device, &self.queue)
     }
     fn refined(
         &self,
         regions: &mut RegionPreview,
-        updates: &mut ExposureUpdates,
+        updates: &mut FrameUpdates,
         source: &Arc<DecodedImage>,
         visible: egui::Rect,
         settings: &BasicAdjustments,
-    ) -> Vec<ExposureFrame> {
+    ) -> Vec<ViewportFrame> {
         refined(
             regions,
             &self.renderer,
@@ -403,7 +403,7 @@ impl Harness {
             settings,
         )
     }
-    fn render(&self, size: (u32, u32), origin: (u32, u32), frames: &[ExposureFrame]) -> Vec<u8> {
+    fn render(&self, size: (u32, u32), origin: (u32, u32), frames: &[ViewportFrame]) -> Vec<u8> {
         render(
             &self.renderer,
             &self.device,
@@ -421,7 +421,7 @@ impl Harness {
         source: &DecodedImage,
         visible: egui::Rect,
         settings: &BasicAdjustments,
-    ) -> ExposureFrame {
+    ) -> ViewportFrame {
         let (w, h) = (source.buffer.width() as f32, source.buffer.height() as f32);
         self.renderer.frame_region_adjusted(
             &self.device,
@@ -488,7 +488,7 @@ fn assert_native_pixels(
 fn check_stale_source_is_discarded(
     gpu: &Harness,
     regions: &mut RegionPreview,
-    updates: &mut ExposureUpdates,
+    updates: &mut FrameUpdates,
 ) {
     let old = source(67, 37, false);
     let frames = regions.frames(
@@ -509,10 +509,13 @@ fn check_stale_source_is_discarded(
 fn check_tiles_match_untiled_across_pans_and_edits(
     gpu: &Harness,
     regions: &mut RegionPreview,
-    updates: &mut ExposureUpdates,
+    updates: &mut FrameUpdates,
     image: &Arc<DecodedImage>,
 ) {
-    let texture = gpu.renderer.upload(&gpu.device, &gpu.queue, &image.buffer);
+    let texture = gpu
+        .renderer
+        .upload(&gpu.device, &gpu.queue, &image.buffer)
+        .unwrap();
     let full = rect(0.0, 0.0, 67.0, 37.0);
     let mut bindings = Vec::new();
     for settings in [
@@ -553,10 +556,13 @@ fn check_tiles_match_untiled_across_pans_and_edits(
 fn check_compare_split(
     gpu: &Harness,
     regions: &mut RegionPreview,
-    updates: &mut ExposureUpdates,
+    updates: &mut FrameUpdates,
     image: &Arc<DecodedImage>,
 ) {
-    let texture = gpu.renderer.upload(&gpu.device, &gpu.queue, &image.buffer);
+    let texture = gpu
+        .renderer
+        .upload(&gpu.device, &gpu.queue, &image.buffer)
+        .unwrap();
     let full = rect(0.0, 0.0, 67.0, 37.0);
     let (size, origin) = ((67, 37), (7, 9));
     let neutral = BasicAdjustments::default();
@@ -623,11 +629,7 @@ fn clipping_source(width: u32) -> Arc<DecodedImage> {
 /// The overlay replaces exactly the flagged positive-alpha pixels with pure
 /// red or blue, in tiles and on the untiled path, and disabled flags leave the
 /// output byte-identical. Flagging follows what each fragment shows.
-fn check_clipping_overlay(
-    gpu: &Harness,
-    regions: &mut RegionPreview,
-    updates: &mut ExposureUpdates,
-) {
+fn check_clipping_overlay(gpu: &Harness, regions: &mut RegionPreview, updates: &mut FrameUpdates) {
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     let pixel_of =
@@ -670,7 +672,10 @@ fn check_clipping_overlay(
     // One tile (8 wide) and several tiles (40 wide, edge 16).
     for width in [8u32, 40] {
         let image = clipping_source(width);
-        let texture = gpu.renderer.upload(&gpu.device, &gpu.queue, &image.buffer);
+        let texture = gpu
+            .renderer
+            .upload(&gpu.device, &gpu.queue, &image.buffer)
+            .unwrap();
         let full = rect(0.0, 0.0, width as f32, 2.0);
         let (size, origin) = ((width, 2), (7, 9));
         let stride = width as usize * 4;
@@ -744,7 +749,10 @@ fn check_clipping_overlay(
     // The before side of a split, and the held original, are flagged from the
     // unedited source; the darkened edit side is not.
     let image = clipping_source(8);
-    let texture = gpu.renderer.upload(&gpu.device, &gpu.queue, &image.buffer);
+    let texture = gpu
+        .renderer
+        .upload(&gpu.device, &gpu.queue, &image.buffer)
+        .unwrap();
     let full = rect(0.0, 0.0, 8.0, 2.0);
     let (size, origin) = ((8, 2), (7, 9));
     let dark = BasicAdjustments::exposure(-3.0).unwrap();
@@ -776,7 +784,7 @@ fn check_clipping_overlay(
 fn check_tone_curves(
     gpu: &Harness,
     regions: &mut RegionPreview,
-    updates: &mut ExposureUpdates,
+    updates: &mut FrameUpdates,
     image: &Arc<DecodedImage>,
 ) {
     let mut edit = filter_core::edit::EditState::default();
@@ -785,8 +793,11 @@ fn check_tone_curves(
     edit.tone.contrast = 0.3;
     edit.color.scalars.saturation = 0.2;
     let settings = BasicAdjustments::new(&edit).unwrap();
-    gpu.renderer.set_curves(&gpu.queue, &settings);
-    let texture = gpu.renderer.upload(&gpu.device, &gpu.queue, &image.buffer);
+    gpu.renderer.set_adjustments(&gpu.queue, &settings).unwrap();
+    let texture = gpu
+        .renderer
+        .upload(&gpu.device, &gpu.queue, &image.buffer)
+        .unwrap();
     let full = rect(0.0, 0.0, 67.0, 37.0);
     let frames = gpu.refined(regions, updates, image, full, &settings);
     let reference = gpu.untiled(&texture, image, full, &settings);
@@ -800,7 +811,7 @@ fn check_tone_curves(
 fn check_cache_stays_bounded(
     gpu: &Harness,
     regions: &mut RegionPreview,
-    updates: &mut ExposureUpdates,
+    updates: &mut FrameUpdates,
     large: &Arc<DecodedImage>,
 ) {
     regions.reset();
@@ -821,7 +832,10 @@ fn check_texture_limited_tiles(gpu: &Harness, limited: &Harness, large: &Arc<Dec
     let visible = rect(60.25, 60.5, 128.5, 125.25);
     let settings = BasicAdjustments::exposure(-0.5).unwrap();
     let frames = limited.refined(&mut regions, &mut updates, large, visible, &settings);
-    let texture = gpu.renderer.upload(&gpu.device, &gpu.queue, &large.buffer);
+    let texture = gpu
+        .renderer
+        .upload(&gpu.device, &gpu.queue, &large.buffer)
+        .unwrap();
     let reference = gpu.untiled(&texture, large, visible, &settings);
     let expected = gpu.render((63, 61), (0, 0), &[reference]);
     let actual = limited.render((63, 61), (0, 0), &frames);

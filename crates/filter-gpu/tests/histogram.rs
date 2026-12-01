@@ -5,7 +5,7 @@ use filter_core::{
     edit::EditState,
     histogram::{BINS, Histogram},
 };
-use filter_gpu::{ExposureRenderer, GpuHistogram};
+use filter_gpu::{GpuHistogram, ViewportRenderer};
 use half::f16;
 use std::time::{Duration, Instant};
 
@@ -88,9 +88,9 @@ fn histogram_matches_cpu_and_double_buffered_jobs_remain_independent() {
             .expect("software adapter required");
         eprintln!("Software GPU: {:?}", adapter.get_info());
         let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-        let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
         let image = fixture();
-        let source = renderer.upload(&device, &queue, &image);
+        let source = renderer.upload(&device, &queue, &image).unwrap();
         let mut gpu = GpuHistogram::new(&device).unwrap();
         let neutral = BasicAdjustments::default();
         let bright = BasicAdjustments::exposure(1.25).unwrap();
@@ -133,7 +133,7 @@ fn histogram_matches_cpu_and_double_buffered_jobs_remain_independent() {
             vec![[f16::NAN, f16::INFINITY, f16::ONE, f16::ZERO]; 51],
         )
         .unwrap();
-        let clear_source = renderer.upload(&device, &queue, &transparent);
+        let clear_source = renderer.upload(&device, &queue, &transparent).unwrap();
         assert!(
             gpu.try_submit(&device, &queue, &clear_source, &neutral, 5)
                 .unwrap()
@@ -204,7 +204,7 @@ fn histogram_matches_cpu_and_double_buffered_jobs_remain_independent() {
             ],
         )
         .unwrap();
-        let invalid_source = renderer.upload(&device, &queue, &invalid);
+        let invalid_source = renderer.upload(&device, &queue, &invalid).unwrap();
         assert!(
             gpu.try_submit(&device, &queue, &invalid_source, &neutral, 7)
                 .unwrap()
@@ -215,7 +215,7 @@ fn histogram_matches_cpu_and_double_buffered_jobs_remain_independent() {
         );
         if device.limits().max_texture_dimension_2d > 2048 {
             let too_wide = ImageBuffer::new(2049, 1, vec![[f16::ONE; 4]; 2049]).unwrap();
-            let too_wide = renderer.upload(&device, &queue, &too_wide);
+            let too_wide = renderer.upload(&device, &queue, &too_wide).unwrap();
             assert!(
                 gpu.try_submit(&device, &queue, &too_wide, &neutral, 8)
                     .is_err()

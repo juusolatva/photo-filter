@@ -4,7 +4,7 @@ use common::*;
 use filter_core::{
     ImageBuffer, cpu_eval::BasicAdjustments, histogram::Histogram, probe::ProbeSample,
 };
-use filter_gpu::{ExposureRenderer, GpuHistogram, GpuProbe, TiledExposure};
+use filter_gpu::{GpuHistogram, GpuProbe, TiledRenderer, ViewportRenderer};
 use half::f16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,7 +56,7 @@ fn f32_shader_matches_cpu_for_sizes_strengths_domains_and_special_pixels() {
 fn half_float_tiles_match_cpu_and_are_seamless_across_tile_sizes() {
     let (device, queue) = gpu();
     let image = image(67, 12);
-    let renderer = TiledExposure::new(&device);
+    let renderer = TiledRenderer::new(&device);
     for (name, settings) in cases() {
         let mut reference: Option<Vec<[f16; 4]>> = None;
         for edge in [67, 17, 13, 5] {
@@ -90,7 +90,7 @@ fn inactive_lut_is_bit_exact_with_no_lut_and_neutral_is_identity() {
     assert_eq!(bits(&a), bits(&b));
     assert_eq!(bits(&b), bits(&input), "neutral edit must be the identity");
     let image = image(67, 10);
-    let renderer = TiledExposure::new(&device);
+    let renderer = TiledRenderer::new(&device);
     let tiled_off = render_tiles(&renderer, &device, &queue, &image, 17, &off);
     assert_eq!(tiled_off, image.pixels());
     assert_eq!(renderer.lut_uploads(), 0);
@@ -101,7 +101,7 @@ fn inactive_lut_is_bit_exact_with_no_lut_and_neutral_is_identity() {
 fn tiled_slot_uploads_once_per_lut_not_per_tile() {
     let (device, queue) = gpu();
     let image = image(40, 24);
-    let renderer = TiledExposure::new(&device);
+    let renderer = TiledRenderer::new(&device);
     let lut = Arc::new(film_lut(17, UNIT));
     // 40x24 with edge 8 is 15 tiles.
     render_tiles(
@@ -166,7 +166,7 @@ fn tiled_slot_uploads_once_per_lut_not_per_tile() {
 fn export_snapshot_keeps_its_own_lut() {
     let (device, queue) = gpu();
     let image: ImageBuffer = image(30, 9);
-    let renderer = TiledExposure::new(&device);
+    let renderer = TiledRenderer::new(&device);
     let first = Arc::new(film_lut(17, UNIT));
     let snapshot = adjustments(&first, 1.0);
     // Later edits create other snapshots with other LUTs; the first is unaffected.
@@ -185,15 +185,14 @@ fn export_snapshot_keeps_its_own_lut() {
 fn render_viewport(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    renderer: &ExposureRenderer,
+    renderer: &ViewportRenderer,
     image: &ImageBuffer,
     settings: &BasicAdjustments,
 ) -> Vec<u8> {
     let (w, h) = (image.width(), image.height());
-    let source = renderer.upload(device, queue, image);
+    let source = renderer.upload(device, queue, image).unwrap();
     renderer.set_viewport(queue, [0.0, 0.0, w as f32, h as f32]);
-    renderer.set_curves(queue, settings);
-    renderer.set_lut(queue, settings).unwrap();
+    renderer.set_adjustments(queue, settings).unwrap();
     let frame = renderer.frame_region_adjusted(device, &source, settings, [0.0, 0.0, 1.0, 1.0]);
     let output = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -294,7 +293,7 @@ fn expected_viewport(
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn viewport_renders_lut_with_premultiplied_alpha_and_rebinds_after_remove() {
     let (device, queue) = gpu();
-    let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let image = image(24, 6);
     let lut = Arc::new(film_lut(65, SHIFTED));
     let mut changed = false;
@@ -320,7 +319,7 @@ fn viewport_renders_lut_with_premultiplied_alpha_and_rebinds_after_remove() {
     // One upload covers all rounds: strength changes never re-upload the lattice.
     assert_eq!(renderer.lut_uploads(), 1);
     renderer
-        .set_lut(&queue, &adjustments(&Arc::new(film_lut(65, SHIFTED)), 1.0))
+        .set_adjustments(&queue, &adjustments(&Arc::new(film_lut(65, SHIFTED)), 1.0))
         .unwrap();
     assert_eq!(
         renderer.lut_uploads(),
@@ -328,7 +327,7 @@ fn viewport_renders_lut_with_premultiplied_alpha_and_rebinds_after_remove() {
         "an equal lattice behind a new Arc"
     );
     renderer
-        .set_lut(&queue, &adjustments(&Arc::new(film_lut(17, UNIT)), 1.0))
+        .set_adjustments(&queue, &adjustments(&Arc::new(film_lut(17, UNIT)), 1.0))
         .unwrap();
     assert_eq!(renderer.lut_uploads(), 2);
 }
@@ -358,9 +357,9 @@ fn collect_histogram(gpu: &mut GpuHistogram, device: &wgpu::Device) -> Histogram
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn histogram_with_lut_matches_cpu_and_caches_the_lattice() {
     let (device, queue) = gpu();
-    let renderer = ExposureRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+    let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
     let image = image(67, 12);
-    let source = renderer.upload(&device, &queue, &image);
+    let source = renderer.upload(&device, &queue, &image).unwrap();
     let mut gpu = GpuHistogram::new(&device).unwrap();
     let lut = Arc::new(film_lut(33, SHIFTED));
     let neutral = Histogram::reference_preview(&image, &BasicAdjustments::default()).unwrap();

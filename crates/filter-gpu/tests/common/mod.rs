@@ -6,7 +6,7 @@ use filter_core::{
     edit::EditState,
     lut::{CubeLut, LutSlot},
 };
-use filter_gpu::{TilePlan, TiledExposure};
+use filter_gpu::{TilePlan, TiledRenderer};
 use half::f16;
 use std::{
     sync::Arc,
@@ -375,9 +375,9 @@ pub fn read_tile(device: &wgpu::Device, pending: &mut filter_gpu::PendingTile) -
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-/// Render every tile of a plan with one `TiledExposure` and assemble the image.
+/// Render every tile of a plan with one `TiledRenderer` and assemble the image.
 pub fn render_tiles(
-    renderer: &TiledExposure,
+    renderer: &TiledRenderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     image: &ImageBuffer,

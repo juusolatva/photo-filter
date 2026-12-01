@@ -17,7 +17,7 @@ pub struct GpuProbe {
     pixel: wgpu::Buffer,
     params: wgpu::Buffer,
     curves: wgpu::Buffer,
-    lut: crate::lut::LutGpu,
+    lut: crate::lut::FinishingGpu,
     output: wgpu::Buffer,
     bindings: wgpu::BindGroup,
     readback: Readback<u64>,
@@ -35,7 +35,7 @@ impl GpuProbe {
             "Device limits cannot support the color probe"
         );
         super::ensure_curve_limits(device)?;
-        let shader = super::exposure_shader(device, include_str!("probe.wgsl"));
+        let shader = super::pipeline_shader(device, include_str!("probe.wgsl"));
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("source pixel color probe"),
             layout: None,
@@ -55,7 +55,7 @@ impl GpuProbe {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let curves = super::curve_buffer(device, "color probe tone curves");
-        let lut = crate::lut::LutGpu::new(device, "color probe LUT")?;
+        let lut = crate::lut::FinishingGpu::new(device, "color probe LUT")?;
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("color probe output"),
             size: BYTES,

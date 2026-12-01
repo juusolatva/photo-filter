@@ -5,7 +5,7 @@ use filter_core::{
     curve,
     edit::{Curve, EditState, GradingWheel, HslBand},
 };
-use filter_gpu::{TilePlan, TiledExposure};
+use filter_gpu::{TilePlan, TiledRenderer};
 use half::f16;
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
@@ -257,7 +257,7 @@ fn test_image(w: u32, h: u32) -> ImageBuffer {
 }
 /// Render every tile of the plan and assemble the half-float image.
 fn render_tiles(
-    renderer: &TiledExposure,
+    renderer: &TiledRenderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     image: &ImageBuffer,
@@ -375,7 +375,7 @@ fn basic_stages_match_cpu_in_f32_and_across_half_float_tiles() {
             view_formats: &[],
         });
         let lut_view = lut_texture.create_view(&Default::default());
-        let renderer = TiledExposure::new(&device);
+        let renderer = TiledRenderer::new(&device);
         for (case, settings) in snapshots().iter().enumerate() {
             let mut expected = pixels.clone();
             settings.apply(&mut expected, w as usize);

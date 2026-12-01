@@ -1,6 +1,6 @@
-//! Explicit GPU test: cargo test -p filter-gpu --test exposure -- --ignored
+//! Explicit GPU test: cargo test -p filter-gpu --test viewport -- --ignored
 use filter_core::{ImageBuffer, cpu_eval::BasicAdjustments, edit::EditState};
-use filter_gpu::ExposureRenderer;
+use filter_gpu::ViewportRenderer;
 use half::f16;
 
 #[test]
@@ -25,7 +25,7 @@ fn preview_basic_adjustments_encode_and_composite_alpha() {
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
-            let renderer = ExposureRenderer::new(&device, format);
+            let renderer = ViewportRenderer::new(&device, format).unwrap();
             renderer.set_viewport(&queue, [0.0, 0.0, 3.0, 2.0]);
             for alpha in [0.0, 0.5, 1.0] {
                 let pixel = [
@@ -35,7 +35,7 @@ fn preview_basic_adjustments_encode_and_composite_alpha() {
                     f16::from_f32(alpha),
                 ];
                 let image = ImageBuffer::new(3, 2, vec![pixel; 6]).unwrap();
-                let source = renderer.upload(&device, &queue, &image);
+                let source = renderer.upload(&device, &queue, &image).unwrap();
                 let output = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("test target"),
                     size: wgpu::Extent3d {
@@ -160,5 +160,38 @@ fn preview_basic_adjustments_encode_and_composite_alpha() {
                 }
             }
         }
+    });
+}
+
+#[test]
+#[ignore = "requires a Vulkan/DX12/Metal software adapter"]
+fn oversized_uploads_are_errors_rather_than_panics() {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
+                & wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            })
+            .await
+            .expect("software adapter required");
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits {
+                    max_texture_dimension_2d: 64,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+        let wide = ImageBuffer::new(65, 1, vec![[f16::ONE; 4]; 65]).unwrap();
+        let error = renderer.upload(&device, &queue, &wide).err().unwrap();
+        assert!(error.to_string().contains("texture limits"), "{error:#}");
     });
 }

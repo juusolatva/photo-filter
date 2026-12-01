@@ -97,7 +97,7 @@ A held key toggles once; key-repeat events do not toggle again.
   filtered image, so the overlay and histogram agree only approximately there and
   at alpha edges.
 - The two flags live in the renderer's shared viewport uniform
-  (`ExposureRenderer::set_clipping_overlay`), so the proxy and full-resolution tiles
+  (`ViewportRenderer::set_clipping_overlay`), so the proxy and full-resolution tiles
   agree with no extra pass, texture or per-tile uniform.
 - It is view state only: not in `EditState`, undo history or presets, kept across
   image loads in the session, and not restored on restart. Histogram, cursor probe
