@@ -202,12 +202,13 @@ cargo test -p filter-app --locked app::tests -- --ignored
 cargo test -p filter-app --locked large_image_exports -- --ignored --nocapture
 ```
 
-[The CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`,
-and manual dispatch. Its Ubuntu 24.04 and Windows 2025 jobs install stable Rust,
+[The CI workflow](.github/workflows/ci.yml) runs on pull requests, merge-queue
+checks, pushes to `main` and manual dispatch. Its Ubuntu 24.04 and Windows 2025 jobs install stable Rust,
 check formatting and Clippy, and run the locked workspace tests. Both jobs explicitly
 run all ignored software-GPU tests serially, including the 36.6MP export regression;
 a missing adapter fails the job. Ubuntu installs Mesa lavapipe and selects its Vulkan
-ICD; Windows selects DX12 and requests the built-in WARP fallback. Test logs print
+ICD through the shared [setup-lavapipe](.github/actions/setup-lavapipe/action.yml)
+action; Windows selects DX12 and requests the built-in WARP fallback. Test logs print
 adapter details. Tests honor `WGPU_BACKEND` and continue to reject GL. Dependency
 caches are saved only from `main`, and newer runs cancel superseded runs on the same ref.
 The app-shell tests run whole-window egui frames against a software device with
@@ -220,8 +221,8 @@ The separate **SonarQube** job runs the workspace tests, including the ignored
 software-GPU regressions on lavapipe, with `cargo-llvm-cov` and uploads LCOV
 coverage and source analysis to SonarQube Cloud.
 Fork and Dependabot pull requests still run coverage but skip the authenticated
-analysis. Pushes to `main`, same-repository pull requests and manual runs publish
-analysis using the repository's `SONAR_TOKEN` secret. Scanner packages use a weekly
+analysis, and merge-queue runs only gate the merge. Pushes to `main`,
+same-repository pull requests and manual runs publish analysis using the repository's `SONAR_TOKEN` secret. Scanner packages use a weekly
 cache saved only from `main`. The coverage report excludes only the slow
 large-image export regression, which continues to run in the Linux/Windows matrix.
 Unit-test modules live under each crate's `tests/unit` directory so coverage

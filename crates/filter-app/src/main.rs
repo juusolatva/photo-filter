@@ -8,6 +8,19 @@ mod ui;
 mod view;
 use std::sync::Arc;
 
+/// `std::thread::spawn` with a name, so panics and debuggers say which worker.
+/// Like `spawn`, panics if the OS cannot create the thread. Linux truncates
+/// names to 15 bytes, so keep them that short.
+pub(crate) fn spawn_named<F>(name: &str, f: F) -> std::thread::JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .expect("failed to spawn thread")
+}
+
 fn main() -> eframe::Result {
     let mut software = false;
     let mut path = None;

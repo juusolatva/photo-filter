@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    branches: [main]
+    types: [checks_requested]
   workflow_dispatch:
 
 permissions:
@@ -50,20 +53,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install Linux dependencies and configure lavapipe
+      - name: Set up lavapipe
         if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxrandr-dev \
-            libxi-dev libxcursor-dev libxinerama-dev libegl1-mesa-dev \
-            libvulkan1 mesa-vulkan-drivers
-          install -d -m 700 "$RUNNER_TEMP/xdg-runtime"
-          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg-runtime" >> "$GITHUB_ENV"
-          lavapipe_icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-          test -f "${lavapipe_icds[0]}"
-          echo "VK_DRIVER_FILES=${lavapipe_icds[0]}" >> "$GITHUB_ENV"
+        uses: ./.github/actions/setup-lavapipe
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -88,11 +80,12 @@ jobs:
   # for coverage. Only the matrix above runs the large-image export regression.
   sonarqube:
     name: SonarQube
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       # Fork and Dependabot PRs have no repository secrets; still run coverage.
-      SONAR_ANALYSIS: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]') }}
+      # Merge-queue runs only gate the merge: the PR and main are analyzed.
+      SONAR_ANALYSIS: ${{ github.event_name != 'merge_group' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,18 +103,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install Linux dependencies and configure lavapipe
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxrandr-dev \
-            libxi-dev libxcursor-dev libxinerama-dev libegl1-mesa-dev \
-            libvulkan1 mesa-vulkan-drivers
-          install -d -m 700 "$RUNNER_TEMP/xdg-runtime"
-          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg-runtime" >> "$GITHUB_ENV"
-          lavapipe_icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-          test -f "${lavapipe_icds[0]}"
-          echo "VK_DRIVER_FILES=${lavapipe_icds[0]}" >> "$GITHUB_ENV"
+      - name: Set up lavapipe
+        uses: ./.github/actions/setup-lavapipe
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1

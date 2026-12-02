@@ -167,7 +167,7 @@ impl PhotoApp {
         let (dialog_tx, dialog_rx) = mpsc::channel();
         let ctx = egui_ctx.clone();
         let max_edge = 2048.min(rs.device.limits().max_texture_dimension_2d);
-        std::thread::spawn(move || {
+        crate::spawn_named("image-decoder", move || {
             while let Ok(mut job) = jobs.recv() {
                 // Bounded active work: coalesce requests queued during the previous decode.
                 while let Ok(newer) = jobs.try_recv() {
@@ -301,7 +301,7 @@ impl PhotoApp {
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
         self.presets.status = "Loading preset…".into();
-        std::thread::spawn(move || {
+        crate::spawn_named("preset-load", move || {
             let path = path.or_else(|| {
                 rfd::FileDialog::new()
                     .add_filter("Photo Filter preset", &["json"])
@@ -327,7 +327,7 @@ impl PhotoApp {
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
         self.lut_ui.loading();
-        std::thread::spawn(move || {
+        crate::spawn_named("lut-load", move || {
             let path = path.or_else(|| {
                 rfd::FileDialog::new()
                     .add_filter("Cube LUT", &["cube"])
@@ -356,7 +356,7 @@ impl PhotoApp {
         self.presets.status = "Saving captured preset…".into();
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::spawn_named("preset-save", move || {
             let result = rfd::FileDialog::new()
                 .add_filter("Photo Filter preset", &["json"])
                 .set_file_name("edited.pfpreset.json")
@@ -377,7 +377,7 @@ impl PhotoApp {
         self.dialog_open = true;
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::spawn_named("open-dialog", move || {
             let path = rfd::FileDialog::new()
                 .add_filter("Images", &["jpg", "jpeg", "png", "webp", "tif", "tiff"])
                 .pick_file();
@@ -404,7 +404,7 @@ impl PhotoApp {
         self.dialog_open = true;
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::spawn_named("export-dialog", move || {
             let path = rfd::FileDialog::new()
                 .add_filter(format.label(), format.extensions())
                 .set_file_name(format!("edited.{}", format.extension()))
