@@ -77,8 +77,8 @@ atomically. Editing, changing export controls or opening another image does not 
 the source, settings or metadata of an active export. Progress reserves a final step for
 encoding and publication. Cancellation is checked between tiles, during GPU readback,
 once per 4096 pixels during CPU conversion, and on buffered file writes during
-encoding. CPU conversion runs in parallel over groups of 256 such chunks (all checks
-for a group come first), and per-pixel dithering is seeded by pixel index, so output is
+encoding. CPU conversion runs in parallel over groups of 32 such chunks (128Ki pixels; all
+checks for a group come first, so a cancellation waits for at most one group), and per-pixel dithering is seeded by pixel index, so output is
 byte-identical regardless of thread count. WebP's encoder compresses the full frame into an internal buffer
 before its first output write; cancellation during that pass waits for compression
 to finish, then prevents publication. Failed/cancelled work leaves the destination intact and removes the
@@ -86,7 +86,7 @@ temporary file. New files use normal creation permissions; replacements preserve
 Unix permission bits. Exporting to a symbolic link replaces its target and keeps the link,
 as preset saves do; a broken link is an error rather than being replaced.
 
-PNG encoding streams without a full-image CPU output buffer. The explicit `image`
+PNG encoding streams; its converted-pixel buffer holds at most one 128Ki-pixel group (up to 1 MiB), never a full large image. The explicit `image`
 JPEG encoder uses an RGB8 CPU buffer (3 bytes per pixel) in addition to the current
 row band, tile buffers and immutable half-float source. This output buffer is capped
 at 512 MiB with fallible allocation. WebP needs an RGBA8 CPU buffer (4 bytes per pixel),

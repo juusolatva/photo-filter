@@ -32,6 +32,42 @@ impl ImageBuffer {
         &self.pixels
     }
 
+    /// Alpha-weighted mean over the source area `xs` x `ys` (pixel units),
+    /// whose total area is `area`. Hidden, non-finite and out-of-range values
+    /// are handled as in [`Self::proxy`].
+    fn area_sample(&self, (x0, x1): (f64, f64), (y0, y1): (f64, f64), area: f64) -> [f16; 4] {
+        let mut sum = [0.0_f64; 4];
+        for iy in y0.floor() as u32..(y1.ceil() as u32).min(self.height) {
+            let row = iy as usize * self.width as usize;
+            let wy = y1.min(f64::from(iy + 1)) - y0.max(f64::from(iy));
+            for ix in x0.floor() as u32..(x1.ceil() as u32).min(self.width) {
+                let weight = (x1.min(f64::from(ix + 1)) - x0.max(f64::from(ix))) * wy;
+                let p = self.pixels[row + ix as usize].map(f16::to_f64);
+                let alpha = if p[3].is_finite() {
+                    p[3].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if alpha <= 0.0 {
+                    continue;
+                }
+                for c in 0..3 {
+                    if p[c].is_finite() {
+                        sum[c] += p[c] * alpha * weight;
+                    }
+                }
+                sum[3] += alpha * weight;
+            }
+        }
+        let alpha = sum[3];
+        let color = |c: usize| if alpha > 0.0 { sum[c] / alpha } else { 0.0 };
+        [
+            f16::from_f64(color(0)),
+            f16::from_f64(color(1)),
+            f16::from_f64(color(2)),
+            f16::from_f64((alpha / area).clamp(0.0, 1.0)),
+        ]
+    }
     /// Exact area reduction in linear light, weighted by alpha to avoid dark fringes.
     /// Rows are computed in parallel; each output pixel sums in a fixed order, so
     /// the result does not depend on the thread count. As in export resizing,
@@ -53,38 +89,9 @@ impl ImageBuffer {
             .par_chunks_mut(w as usize)
             .enumerate()
             .for_each(|(y, row)| {
-                let (y0, y1) = (y as f64 * sy, (y + 1) as f64 * sy);
+                let rows = (y as f64 * sy, (y + 1) as f64 * sy);
                 for (x, out) in row.iter_mut().enumerate() {
-                    let (x0, x1) = (x as f64 * sx, (x + 1) as f64 * sx);
-                    let mut sum = [0.0_f64; 4];
-                    for iy in y0.floor() as u32..(y1.ceil() as u32).min(self.height) {
-                        for ix in x0.floor() as u32..(x1.ceil() as u32).min(self.width) {
-                            let weight = (x1.min((ix + 1) as f64) - x0.max(ix as f64))
-                                * (y1.min((iy + 1) as f64) - y0.max(iy as f64));
-                            let p = self.pixels[(iy * self.width + ix) as usize].map(f16::to_f64);
-                            let alpha = if p[3].is_finite() {
-                                p[3].clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            if alpha > 0.0 {
-                                for c in 0..3 {
-                                    if p[c].is_finite() {
-                                        sum[c] += p[c] * alpha * weight;
-                                    }
-                                }
-                                sum[3] += alpha * weight;
-                            }
-                        }
-                    }
-                    let alpha = sum[3];
-                    let color = |c: usize| if alpha > 0.0 { sum[c] / alpha } else { 0.0 };
-                    *out = [
-                        f16::from_f64(color(0)),
-                        f16::from_f64(color(1)),
-                        f16::from_f64(color(2)),
-                        f16::from_f64((alpha / (sx * sy)).clamp(0.0, 1.0)),
-                    ];
+                    *out = self.area_sample((x as f64 * sx, (x + 1) as f64 * sx), rows, sx * sy);
                 }
             });
         Self {

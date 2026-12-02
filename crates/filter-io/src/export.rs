@@ -571,8 +571,10 @@ fn write_pixels<const N: usize>(output: &mut impl Write, pixels: &[[u8; N]]) -> 
 
 /// Pixels converted per cancellation check.
 const CHECK_PIXELS: usize = 4096;
-/// Chunks converted in parallel between hand-offs to the encoder (1 Mi pixels).
-const GROUP_CHUNKS: usize = 256;
+/// Chunks converted in parallel between hand-offs to the encoder (128 Ki
+/// pixels): bounds both the converted-pixel buffer and how long a cancellation
+/// requested mid-group waits.
+const GROUP_CHUNKS: usize = 32;
 
 /// Convert `band`, whose first pixel has global index `first`, and pass the
 /// results to `emit` in order. Cancellation is checked once per 4096-pixel
