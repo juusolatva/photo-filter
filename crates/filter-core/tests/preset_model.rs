@@ -600,3 +600,98 @@ fn out_of_range_mixer_is_rejected_by_presets() {
     assert!(edit.apply(&patch(raw), &Sections::ALL).is_err());
     assert_eq!(edit, EditState::default());
 }
+
+#[test]
+fn known_op_tags_match_every_variant() {
+    let samples = [
+        KnownOp::Levels {
+            in_black: 0.0,
+            gamma: 1.0,
+            in_white: 1.0,
+            out_black: 0.0,
+            out_white: 1.0,
+        },
+        KnownOp::ColorMatrix3x3 {
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            bias: [0.0; 3],
+        },
+        KnownOp::FilmGrain {
+            amount: 0.1,
+            size: 1.0,
+            roughness: 0.5,
+        },
+    ];
+    assert_eq!(samples.len(), KnownOp::TAGS.len());
+    for (op, tag) in samples.iter().zip(KnownOp::TAGS) {
+        let raw = serde_json::to_value(op).unwrap();
+        assert_eq!(raw["type"], tag);
+        assert_eq!(op.tag(), tag);
+        assert!(KnownOp::is_known_tag(tag));
+        // A known tag always decodes as typed, never as an opaque operation.
+        let decoded: FilterOp = serde_json::from_value(raw).unwrap();
+        assert_eq!(decoded, FilterOp::Known(op.clone()));
+    }
+    assert!(!KnownOp::is_known_tag("SpectralBloomV7"));
+}
+
+#[test]
+fn range_errors_name_the_field_and_deferred_fields_have_sign_constraints() {
+    let message = |f: fn(&mut EditState)| {
+        let mut edit = EditState::default();
+        f(&mut edit);
+        edit.validate().unwrap_err().to_string()
+    };
+    assert_eq!(
+        message(|e| e.calibration.exposure = 5.5),
+        "calibration.exposure must be between -5 and +5"
+    );
+    assert_eq!(
+        message(|e| e.tone.shadows = -1.5),
+        "tone.shadows must be between -1 and +1"
+    );
+    assert_eq!(
+        message(|e| e.color.scalars.vibrance = 2.0),
+        "color.vibrance must be between -1 and +1"
+    );
+    assert_eq!(
+        message(|e| e.detail.sharpening_radius = 0.0),
+        "detail.sharpening_radius must be greater than 0"
+    );
+    assert_eq!(
+        message(|e| e.detail.noise_reduction = -0.1),
+        "detail.noise_reduction must not be negative"
+    );
+    assert_eq!(
+        message(|e| e.finishing.grain_size = -1.0),
+        "finishing.grain_size must be greater than 0"
+    );
+    assert_eq!(
+        message(|e| e.finishing.grain_roughness = 1.5),
+        "finishing.grain_roughness must be between 0 and +1"
+    );
+    // Signed deferred controls stay finite-only.
+    let mut edit = EditState::default();
+    edit.tone.clarity = -0.5;
+    edit.detail.lateral_ca = [-0.2, 0.3];
+    edit.color.scalars.defringe = -0.1;
+    edit.validate().unwrap();
+}
+
+#[test]
+fn duplicate_keys_are_rejected_at_any_depth() {
+    let duplicated_section = PARTIAL.replacen('{', "{\"name\": \"a\", ", 1);
+    assert_ne!(duplicated_section, PARTIAL);
+    // Inside an opaque operation, which the typed parse used to collapse.
+    let duplicated_opaque = FUTURE_NODE.replacen(
+        "\"type\": \"SpectralBloomV7\"",
+        "\"type\": \"SpectralBloomV7\", \"type\": \"SpectralBloomV7\"",
+        1,
+    );
+    assert_ne!(duplicated_opaque, FUTURE_NODE);
+    for json in [duplicated_section, duplicated_opaque] {
+        let error = Preset::from_json(&json).unwrap_err().to_string();
+        assert!(error.contains("duplicate key"), "{error}");
+    }
+    Preset::from_json(PARTIAL).unwrap();
+    Preset::from_json(FUTURE_NODE).unwrap();
+}

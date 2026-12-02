@@ -131,8 +131,9 @@ grading balance are also −1 to +1 (see [the HSL mixer](pointwise.md#hsl-mixer)
 are 0 to +1. Channel mixer coefficients are −2 to +2; rows are output channels in linear
 sRGB primaries, and monochrome outputs the luminance of the mixed color (see
 [the channel mixer](pointwise.md#channel-mixer-and-monochrome)). Defringe must be finite
-and is not yet rendered; nonzero values are rejected at render time. Out-of-range values
-are rejected, never rescaled.
+and is not yet rendered; nonzero values are rejected at render time. Unrendered detail and
+grain fields have sign constraints only (see [the pointwise contract](pointwise.md)).
+Out-of-range values are rejected, never rescaled, and errors name the field.
 
 Color JSON flattens scalar fields inside `color`. `hsl`, when present, contains
 eight entries in red/orange/yellow/green/aqua/blue/purple/magenta order. `grading`
@@ -210,7 +211,7 @@ base64 is strict (alphabet, padding, no whitespace, canonical trailing bits); in
 capped at `raw + 1` bytes whatever the compression ratio, and the result must be exactly `raw`
 bytes with nothing after the zlib stream; every value must be a finite f16 with `|v| <= 8`.
 Any failure rejects the whole preset at load, naming the LUT. The whole file stays under the
-16 MiB limit. A duplicate `lut` key is rejected.
+16 MiB limit. A duplicate `lut` key is rejected, as is a duplicate key anywhere in a preset, including inside opaque custom-node payloads.
 
 Schema: a preset is written as `schema_version` 2 only when its Finishing patch holds a LUT,
 and as version 1 otherwise, so LUT-free presets still load in older builds. Readers accept 1
