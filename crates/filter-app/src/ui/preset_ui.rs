@@ -234,5 +234,5 @@ fn capture(
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/preset_ui_tests.rs"]
+#[path = "../../tests/unit/preset_ui_tests.rs"]
 mod tests;

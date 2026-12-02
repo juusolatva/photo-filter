@@ -1,6 +1,7 @@
-use crate::clipping::ClippingOverlay;
+use crate::ui::clipping::ClippingOverlay;
+use crate::view::Placement;
 use eframe::egui;
-use filter_core::cpu_eval::BasicAdjustments;
+use filter_core::{ImageBuffer, cpu_eval::BasicAdjustments};
 use filter_gpu::{FrameUpdates, SourceTexture, Tile, ViewportFrame, ViewportRenderer};
 use filter_io::DecodedImage;
 use std::sync::{Arc, mpsc};
@@ -119,6 +120,105 @@ pub struct RegionPreview {
     clock: u64,
     edge: u32,
     pub error: Option<String>,
+}
+
+/// Viewport rendering state for the current proxy and full-resolution tiles.
+pub(crate) struct Preview {
+    pub(crate) renderer: Arc<ViewportRenderer>,
+    pub(crate) texture: Option<SourceTexture>,
+    pub(crate) frame: Option<ViewportFrame>,
+    pub(crate) updates: FrameUpdates,
+    pub(crate) regions: RegionPreview,
+    pub(crate) proxy_scale: f32,
+    /// Physical x left of which the original is shown; see `Compare`.
+    pub(crate) before_until: f32,
+    /// Viewport-only clipping overlay; see `ClippingOverlay`.
+    pub(crate) clipping: ClippingOverlay,
+}
+impl Preview {
+    /// Upload a new proxy and drop every frame/tile tied to the old image. A
+    /// failed upload leaves the previous image in place.
+    pub(crate) fn replace_source(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        source: &ImageBuffer,
+        proxy: &ImageBuffer,
+    ) -> anyhow::Result<()> {
+        let texture = self
+            .renderer
+            .upload(&rs.device, &rs.queue, proxy)?
+            .with_source_size(source.width(), source.height());
+        self.regions.reset();
+        self.frame = None;
+        self.proxy_scale = (proxy.width() as f32 / source.width() as f32)
+            .min(proxy.height() as f32 / source.height() as f32);
+        self.texture = Some(texture);
+        Ok(())
+    }
+
+    /// Paint the proxy, plus refined full-resolution tiles at high zoom.
+    pub(crate) fn paint(
+        &mut self,
+        ui: &egui::Ui,
+        device: &wgpu::Device,
+        viewport: egui::Rect,
+        placement: Placement,
+        source: &Arc<DecodedImage>,
+        adjustments: &BasicAdjustments,
+    ) {
+        let Placement {
+            image,
+            visible,
+            physical_scale,
+        } = placement;
+        let Some(texture) = &self.texture else {
+            return;
+        };
+        if !visible.is_positive() {
+            return;
+        }
+        let dims = egui::vec2(source.buffer.width() as f32, source.buffer.height() as f32);
+        let origin = (visible.min - image.min) / image.size();
+        let extent = visible.size() / image.size();
+        let uv = [origin.x, origin.y, extent.x, extent.y];
+        let frame = self.frame.get_or_insert_with(|| {
+            self.renderer
+                .frame_region_adjusted(device, texture, adjustments, uv)
+        });
+        self.renderer.update_frame(
+            &mut self.updates,
+            frame,
+            adjustments,
+            uv,
+            [0.0, 0.0, 1.0, 1.0],
+        );
+        let mut frames = vec![frame.clone()];
+        if needs_regions(self.proxy_scale, physical_scale) {
+            frames.extend(self.regions.frames(
+                &self.renderer,
+                device,
+                &mut self.updates,
+                source,
+                egui::Rect::from_min_size(
+                    egui::pos2(origin.x * dims.x, origin.y * dims.y),
+                    egui::vec2(extent.x * dims.x, extent.y * dims.y),
+                ),
+                adjustments,
+            ));
+        }
+        self.updates.flush();
+        let callback = PreviewCallback {
+            renderer: self.renderer.clone(),
+            frames,
+            viewport: visible,
+            before_until: self.before_until,
+            clipping: self.clipping,
+            adjustments: adjustments.clone(),
+        };
+        ui.painter()
+            .with_clip_rect(viewport)
+            .add(egui_wgpu::Callback::new_paint_callback(visible, callback));
+    }
 }
 
 #[cfg(test)]

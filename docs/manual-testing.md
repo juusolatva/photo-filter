@@ -18,7 +18,7 @@ a transparent PNG, a sharp pixel grid and a photo larger than 36 MP ready.
 
 ## Adjustments and histogram
 
-- [ ] Move every basic slider; the preview changes. Click **Reset adjustments**; the preview returns to neutral.
+- [ ] Move every basic slider; the preview changes. Click **Reset adjustments**; the preview returns to neutral and the button is disabled until a basic slider moves again.
 - [ ] Drag sliders rapidly; preview and histogram settle on the final settings without freezing.
 - [ ] Pan and zoom; histogram stays unchanged. Edit exposure; curves and clipping counts update.
 - [ ] Hover the histogram; counts appear. During updates, old curves dim and old counts are hidden.
@@ -29,6 +29,7 @@ a transparent PNG, a sharp pixel grid and a photo larger than 36 MP ready.
 - [ ] Click to add points, drag them past their neighbors and the plot edges; points keep their order and stay inside the plot, and endpoints only move vertically.
 - [ ] Double-click and right-click interior points to remove them; endpoints cannot be removed.
 - [ ] Edit Red, Green and Blue; only that tint changes. Switch tabs; each keeps its own curve. **Reset curve** resets the selected channel only.
+- [ ] Apply a preset whose curve has an output above 1 or below 0; the point shows as a triangle at the top or bottom edge, and dragging it brings it back into range.
 - [ ] At 100%, while tiles refine, and with Before/after split, curves match the proxy without seams. Exports match the preview.
 - [ ] Undo/redo each point drag and click. Apply a preset containing curves; the plot shows them.
 
@@ -37,7 +38,7 @@ a transparent PNG, a sharp pixel grid and a photo larger than 36 MP ready.
 - [ ] Edit exposure and color, then click **Before/after**; the left side shows the original and the right the edit, with matching labels.
 - [ ] Drag the divider across the canvas; the image does not pan, and the line and the image change stay aligned at 100%, Fit and 125%/150% display scaling.
 - [ ] Pan and zoom while split, including at 100% while tiles refine; the divider stays put, with no seams or misaligned columns at the split.
-- [ ] Hold **Space**; the whole canvas shows the original until release. Tab to **Reset adjustments**, then press Space; adjustments are not reset.
+- [ ] Hold **Space**; the whole canvas shows the original until release. Move a basic slider, Tab to **Reset adjustments**, then press Space; adjustments are not reset.
 - [ ] Click **Before/after** again; the edit shows everywhere. Histogram, cursor color and exports describe the edit throughout.
 
 ## Clipping overlay

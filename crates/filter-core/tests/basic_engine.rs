@@ -812,3 +812,28 @@ fn perturbation_ratio(adjustments: &BasicAdjustments, rgb: [f32; 3], rel: f32) -
     }
     worst
 }
+
+#[test]
+fn basic_neutrality_tracks_exactly_what_reset_basic_resets() {
+    let mut edit = EditState::default();
+    assert!(edit.basic_is_neutral());
+    // Controls outside the Basic panel do not count.
+    edit.tone.clarity = 0.3;
+    edit.curves.master.0[1][1] = 0.6;
+    edit.color.hsl[0].hue = 0.2;
+    assert!(edit.basic_is_neutral());
+    for mutate in [
+        (|e: &mut EditState| e.calibration.exposure = 0.5) as fn(&mut EditState),
+        |e| e.calibration.tint = -0.1,
+        |e| e.tone.blacks = 0.2,
+        |e| e.color.scalars.vibrance = 0.1,
+        |e| e.color.scalars.saturation = -0.1,
+    ] {
+        let mut changed = edit.clone();
+        mutate(&mut changed);
+        assert!(!changed.basic_is_neutral());
+        changed.reset_basic();
+        assert!(changed.basic_is_neutral());
+        assert_eq!(changed, edit, "reset_basic keeps the other sections");
+    }
+}

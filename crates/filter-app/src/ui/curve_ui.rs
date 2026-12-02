@@ -50,13 +50,16 @@ impl Channel {
 }
 
 /// The control point within `radius` (per axis, curve units) of `pos`, if any.
+/// Points are measured where they are drawn: an output outside 0..1 (allowed
+/// for HDR curves) is pinned to the plot edge, so it can still be grabbed.
 pub fn nearest(curve: &Curve, pos: [f32; 2], radius: [f32; 2]) -> Option<usize> {
     curve
         .0
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let d = [(p[0] - pos[0]) / radius[0], (p[1] - pos[1]) / radius[1]];
+            let shown = p[1].clamp(0.0, 1.0);
+            let d = [(p[0] - pos[0]) / radius[0], (shown - pos[1]) / radius[1]];
             (i, d[0] * d[0] + d[1] * d[1])
         })
         .filter(|(_, d)| *d <= 1.0)
@@ -99,10 +102,39 @@ pub fn remove(curve: &mut Curve, index: usize) -> bool {
     interior
 }
 
+/// The curve sampled for drawing, in curve units, rebuilt only when the
+/// control points or the sample count change.
+struct Samples {
+    points: Vec<[f32; 2]>,
+    line: Vec<[f32; 2]>,
+}
+impl Samples {
+    fn for_curve<'a>(cache: &'a mut Option<Self>, curve: &Curve, samples: usize) -> &'a [[f32; 2]] {
+        let stale = cache
+            .as_ref()
+            .is_none_or(|c| c.points != curve.0 || c.line.len() != samples + 1);
+        if stale {
+            let spline = Spline::new(curve);
+            let line = (0..=samples)
+                .map(|i| {
+                    let x = i as f32 / samples as f32;
+                    [x, spline.eval(f64::from(x)) as f32]
+                })
+                .collect();
+            *cache = Some(Self {
+                points: curve.0.clone(),
+                line,
+            });
+        }
+        &cache.as_ref().expect("filled above").line
+    }
+}
+
 #[derive(Default)]
 pub struct CurveUi {
     pub channel: Channel,
     dragging: Option<usize>,
+    samples: Option<Samples>,
     /// The plot's screen rect from the last frame, for headless tests.
     #[cfg(test)]
     pub plot: Option<egui::Rect>,
@@ -142,7 +174,19 @@ impl CurveUi {
         let hovered = response
             .hover_pos()
             .and_then(|pos| nearest(curve, to_curve(pos), radius));
-        paint(ui, rect, curve, self.channel, self.dragging.or(hovered));
+        let line = Samples::for_curve(
+            &mut self.samples,
+            curve,
+            (rect.width() as usize).clamp(64, 512),
+        );
+        paint(
+            ui,
+            rect,
+            curve,
+            line,
+            self.channel,
+            self.dragging.or(hovered),
+        );
         let focus = self.dragging.or(hovered).and_then(|i| curve.0.get(i));
         ui.label(match focus {
             Some([x, y]) => format!("Input {:.0} → output {:.0}", x * 255.0, y * 255.0),
@@ -200,7 +244,14 @@ impl CurveUi {
     }
 }
 
-fn paint(ui: &egui::Ui, rect: egui::Rect, curve: &Curve, channel: Channel, active: Option<usize>) {
+fn paint(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    curve: &Curve,
+    line: &[[f32; 2]],
+    channel: Channel,
+    active: Option<usize>,
+) {
     let painter = ui.painter().with_clip_rect(rect.expand(6.0));
     let to_screen = |[x, y]: [f32; 2]| {
         egui::pos2(
@@ -216,35 +267,41 @@ fn paint(ui: &egui::Ui, rect: egui::Rect, curve: &Curve, channel: Channel, activ
         painter.hline(rect.x_range(), rect.bottom() - t * rect.height(), grid);
     }
     painter.line_segment([to_screen([0.0, 0.0]), to_screen([1.0, 1.0])], grid);
-    let spline = Spline::new(curve);
-    let samples = (rect.width() as usize).clamp(64, 512);
-    let line: Vec<egui::Pos2> = (0..=samples)
-        .map(|i| {
-            let x = i as f32 / samples as f32;
-            to_screen([x, spline.eval(f64::from(x)) as f32])
-        })
-        .collect();
     let plot = ui.painter().with_clip_rect(rect);
     plot.add(egui::Shape::line(
-        line,
+        line.iter().map(|&p| to_screen(p)).collect(),
         egui::Stroke::new(1.5, channel.color()),
     ));
-    for (i, point) in curve.0.iter().enumerate() {
-        let center = to_screen(*point);
+    for (i, &[x, y]) in curve.0.iter().enumerate() {
         let selected = active == Some(i);
-        painter.circle(
-            center,
-            if selected { 5.0 } else { 3.5 },
-            if selected {
-                channel.color()
-            } else {
-                egui::Color32::from_gray(28)
-            },
-            egui::Stroke::new(1.5, channel.color()),
-        );
+        let fill = if selected {
+            channel.color()
+        } else {
+            egui::Color32::from_gray(28)
+        };
+        let stroke = egui::Stroke::new(1.5, channel.color());
+        let size = if selected { 5.0 } else { 3.5 };
+        if (0.0..=1.0).contains(&y) {
+            painter.circle(to_screen([x, y]), size, fill, stroke);
+        } else {
+            // An HDR output beyond the plot: pin it to the edge as a triangle
+            // pointing toward its value, where it can still be grabbed.
+            let edge = to_screen([x, y.clamp(0.0, 1.0)]);
+            let toward = if y > 1.0 { -1.0 } else { 1.0 };
+            let s = size + 1.0;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    edge + egui::vec2(0.0, toward * s),
+                    edge + egui::vec2(-s, -toward * s * 0.6),
+                    edge + egui::vec2(s, -toward * s * 0.6),
+                ],
+                fill,
+                stroke,
+            ));
+        }
     }
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/curve_ui_tests.rs"]
+#[path = "../../tests/unit/curve_ui_tests.rs"]
 mod tests;

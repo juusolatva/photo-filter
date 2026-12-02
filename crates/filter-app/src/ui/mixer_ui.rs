@@ -93,7 +93,7 @@ pub fn percent(value: f64) -> String {
 }
 /// Typed percent back to a -1..1 value, limited to the slider range.
 pub fn parse_percent(text: &str) -> Option<f64> {
-    crate::slider::parse_percent(text, -1.0, 1.0)
+    crate::ui::slider::parse_percent(text, -1.0, 1.0)
 }
 
 /// The largest chroma at lightness `l` and OkLCh hue `degrees` whose color stays
@@ -237,7 +237,7 @@ fn slider(
     );
     paint_gradient(ui, strip, from, to);
     // Double-click returns a slider to neutral.
-    let reset = crate::slider::double_clicked(ui, &response) && *value != 0.0;
+    let reset = crate::ui::slider::double_clicked(ui, &response) && *value != 0.0;
     if reset {
         *value = 0.0;
     }
@@ -260,5 +260,5 @@ pub(crate) fn paint_gradient(
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/mixer_ui_tests.rs"]
+#[path = "../../tests/unit/mixer_ui_tests.rs"]
 mod tests;

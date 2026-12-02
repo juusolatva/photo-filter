@@ -1,7 +1,7 @@
 //! Vignette section: amount, midpoint, roundness and feather of the crop-relative
 //! Finishing vignette. The values live in `Finishing`, so every slider gesture is
 //! one ordinary undo step.
-use crate::{lut_ui, mixer_ui};
+use crate::ui::{lut_ui, mixer_ui};
 use eframe::egui;
 use filter_core::edit::Finishing;
 
@@ -82,7 +82,7 @@ fn slider(ui: &mut egui::Ui, spec: &Spec, value: &mut f32, default: f32) -> bool
                 .update_while_editing(false),
         )
         .on_hover_text(spec.hover);
-    let reset = crate::slider::double_clicked(ui, &response) && *value != default;
+    let reset = crate::ui::slider::double_clicked(ui, &response) && *value != default;
     if reset {
         *value = default;
     }
@@ -90,5 +90,5 @@ fn slider(ui: &mut egui::Ui, spec: &Spec, value: &mut f32, default: f32) -> bool
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/vignette_ui_tests.rs"]
+#[path = "../../tests/unit/vignette_ui_tests.rs"]
 mod tests;

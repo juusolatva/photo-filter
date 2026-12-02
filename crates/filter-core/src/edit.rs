@@ -533,6 +533,17 @@ impl EditState {
         self.color.scalars.saturation = 0.0;
     }
 
+    /// Whether every control [`Self::reset_basic`] resets is already neutral.
+    pub fn basic_is_neutral(&self) -> bool {
+        self.calibration == Calibration::default()
+            && Tone {
+                clarity: self.tone.clarity,
+                ..Tone::default()
+            } == self.tone
+            && self.color.scalars.vibrance == 0.0
+            && self.color.scalars.saturation == 0.0
+    }
+
     /// Reset only the eight HSL mixer bands.
     pub fn reset_hsl(&mut self) {
         self.color.hsl = Default::default();

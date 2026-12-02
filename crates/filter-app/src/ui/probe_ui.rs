@@ -182,5 +182,5 @@ impl ProbeUi {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/probe_ui_tests.rs"]
+#[path = "../../tests/unit/probe_ui_tests.rs"]
 mod tests;
