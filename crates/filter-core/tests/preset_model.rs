@@ -622,7 +622,7 @@ fn known_op_tags_match_every_variant() {
         },
     ];
     assert_eq!(samples.len(), KnownOp::TAGS.len());
-    for (op, tag) in samples.iter().zip(KnownOp::TAGS) {
+    for (op, &tag) in samples.iter().zip(KnownOp::TAGS) {
         let raw = serde_json::to_value(op).unwrap();
         assert_eq!(raw["type"], tag);
         assert_eq!(op.tag(), tag);

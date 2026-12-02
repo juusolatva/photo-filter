@@ -292,17 +292,12 @@ impl Calibration {
 impl Tone {
     /// Clarity is not rendered yet and stays finite-only (it is signed).
     fn validate_ranges(&self) -> Result<(), ModelError> {
-        for (field, value) in [
-            ("brightness", self.brightness),
-            ("contrast", self.contrast),
-            ("highlights", self.highlights),
-            ("shadows", self.shadows),
-            ("whites", self.whites),
-            ("blacks", self.blacks),
-        ] {
-            within(&format!("tone.{field}"), value, -1.0..=1.0)?;
-        }
-        Ok(())
+        within("tone.brightness", self.brightness, -1.0..=1.0)?;
+        within("tone.contrast", self.contrast, -1.0..=1.0)?;
+        within("tone.highlights", self.highlights, -1.0..=1.0)?;
+        within("tone.shadows", self.shadows, -1.0..=1.0)?;
+        within("tone.whites", self.whites, -1.0..=1.0)?;
+        within("tone.blacks", self.blacks, -1.0..=1.0)
     }
 }
 impl Detail {

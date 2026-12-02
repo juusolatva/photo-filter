@@ -27,11 +27,33 @@ pub enum ScaleClass {
     Image,
 }
 
-/// Initial typed node schemas; other operations remain opaque until their schema
-/// and implementation are introduced. Known malformed operations are errors.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum KnownOp {
+/// Defines [`KnownOp`] together with its tag list, so a variant can never be
+/// missing from [`KnownOp::TAGS`] (which would silently decode it as an opaque
+/// `FilterOp::Unknown`). Variants must not use `#[serde(rename)]`: the serde
+/// tag is the variant name, and a test checks that.
+macro_rules! known_ops {
+    ($($name:ident { $($field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
+        /// Initial typed node schemas; other operations remain opaque until their
+        /// schema and implementation are introduced. Known malformed operations
+        /// are errors.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type")]
+        pub enum KnownOp {
+            $($name { $($field: $ty),* },)*
+        }
+        impl KnownOp {
+            /// The serialized `type` tag of every variant, generated with the enum.
+            pub const TAGS: &[&str] = &[$(stringify!($name)),*];
+            /// This operation's serialized `type` tag.
+            pub fn tag(&self) -> &'static str {
+                match self {
+                    $(Self::$name { .. } => stringify!($name),)*
+                }
+            }
+        }
+    };
+}
+known_ops! {
     Levels {
         in_black: f32,
         gamma: f32,
@@ -50,18 +72,6 @@ pub enum KnownOp {
     },
 }
 impl KnownOp {
-    /// The serialized `type` tag of every variant. Deserialization and opaque-node
-    /// validation both use this list, so a new variant is never silently routed
-    /// to `FilterOp::Unknown`; a test checks it against [`Self::tag`].
-    pub const TAGS: [&'static str; 3] = ["Levels", "ColorMatrix3x3", "FilmGrain"];
-    /// This operation's serialized `type` tag.
-    pub fn tag(&self) -> &'static str {
-        match self {
-            Self::Levels { .. } => "Levels",
-            Self::ColorMatrix3x3 { .. } => "ColorMatrix3x3",
-            Self::FilmGrain { .. } => "FilmGrain",
-        }
-    }
     /// Whether `tag` names a typed operation.
     pub fn is_known_tag(tag: &str) -> bool {
         Self::TAGS.contains(&tag)
