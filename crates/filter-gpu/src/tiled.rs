@@ -321,6 +321,8 @@ impl TiledRenderer {
     /// GPU/staging memory stays bounded by the tile size. `on_tile` runs after
     /// each tile (for progress). Cancellation (checked between and while waiting
     /// on tiles) yields [`Cancelled`]; a tile readback that takes over 60 s fails.
+    /// A plan made for other dimensions than `source` yields one error, rather
+    /// than bands with uncovered (blank) pixels.
     ///
     /// Polls the device without blocking but waits between polls: call from a
     /// worker thread, never the UI thread.
@@ -336,11 +338,29 @@ impl TiledRenderer {
         mut on_tile: impl FnMut() + 'a,
     ) -> impl Iterator<Item = Result<Vec<[f16; 4]>>> + 'a {
         let mut tiles = plan.tiles().peekable();
+        let mut mismatch =
+            ((plan.width, plan.height) != (source.width(), source.height())).then(|| {
+                anyhow::anyhow!(
+                    "Tile plan is for {}x{}, but the source is {}x{}",
+                    plan.width,
+                    plan.height,
+                    source.width(),
+                    source.height()
+                )
+            });
+        let mut failed = false;
         let check = move || -> Result<()> {
             ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
             Ok(())
         };
         std::iter::from_fn(move || {
+            if let Some(error) = mismatch.take() {
+                failed = true;
+                return Some(Err(error));
+            }
+            if failed {
+                return None;
+            }
             let first = *tiles.peek()?;
             let mut band = || -> Result<Vec<[f16; 4]>> {
                 check()?;

@@ -548,3 +548,31 @@ fn reused_tile_resources_follow_snapshot_changes_between_tiles() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a Vulkan/DX12/Metal software adapter"]
+fn render_bands_rejects_a_plan_for_other_dimensions() {
+    let (device, queue) = gpu();
+    let renderer = TiledRenderer::new(&device);
+    let source = ImageBuffer::new(48, 24, vec![[f16::ONE; 4]; 48 * 24]).unwrap();
+    let adjustments = BasicAdjustments::default();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for (width, height) in [(40, 24), (48, 16), (56, 24)] {
+        let plan = filter_gpu::TilePlan::new(width, height, &device.limits(), 16).unwrap();
+        let mut tiles = 0;
+        let mut bands = renderer.render_bands(
+            &device,
+            &queue,
+            &source,
+            &adjustments,
+            &plan,
+            &cancel,
+            || tiles += 1,
+        );
+        let error = bands.next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("Tile plan"), "{error:#}");
+        assert!(bands.next().is_none(), "nothing follows the error");
+        drop(bands);
+        assert_eq!(tiles, 0, "no tile was rendered");
+    }
+}
