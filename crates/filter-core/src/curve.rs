@@ -29,9 +29,10 @@ pub const UNIFORM_BYTES: usize = (2 + LUT_SIZE) * 16;
 /// assert!((spline.eval(0.5) - 0.8).abs() < 1e-6);
 /// // Between two equal points the curve stays flat instead of bulging.
 /// assert!((spline.eval(0.55) - 0.8).abs() < 1e-6);
-/// // Outside [0, 1] it continues along the end tangent.
-/// let [_, slope] = spline.end_slopes();
-/// assert!((spline.eval(1.5) - (1.0 + 0.5 * slope)).abs() < 1e-6);
+/// // Outside [0, 1] it continues along the end tangent: 0.9 here, from the
+/// // three-point estimate over the last two segments (slopes 0.5 and 0).
+/// assert!((spline.end_slopes()[1] - 0.9).abs() < 1e-6);
+/// assert!((spline.eval(1.5) - 1.45).abs() < 1e-6);
 /// ```
 #[derive(Clone, Debug)]
 pub struct Spline {

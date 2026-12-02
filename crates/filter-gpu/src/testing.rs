@@ -10,8 +10,15 @@ pub fn software_adapter() -> wgpu::Adapter {
 }
 
 /// [`software_adapter`] with the instance that owns it, for callers that
-/// build an `egui_wgpu::RenderState`.
+/// build an `egui_wgpu::RenderState`. Both are created once per test process
+/// and shared; every device requested from them is still independent.
 pub fn software_instance_and_adapter() -> (wgpu::Instance, wgpu::Adapter) {
+    static SHARED: std::sync::OnceLock<(wgpu::Instance, wgpu::Adapter)> =
+        std::sync::OnceLock::new();
+    SHARED.get_or_init(create_instance_and_adapter).clone()
+}
+
+fn create_instance_and_adapter() -> (wgpu::Instance, wgpu::Adapter) {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
