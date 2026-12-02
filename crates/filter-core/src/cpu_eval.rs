@@ -105,6 +105,17 @@ impl BasicAdjustments {
     /// Compile only the basic stages. Reject active effects not implemented by this
     /// renderer rather than silently dropping them (see [`Self::unsupported`]).
     /// Opaque unknown nodes stay muted.
+    ///
+    /// ```
+    /// use filter_core::{cpu_eval::BasicAdjustments, edit::EditState};
+    ///
+    /// let mut edit = EditState::default();
+    /// edit.calibration.exposure = 1.0;
+    /// assert!(BasicAdjustments::new(&edit).is_ok());
+    /// // Grain is part of the edit model but not of this renderer.
+    /// edit.finishing.grain_amount = 0.2;
+    /// assert!(BasicAdjustments::new(&edit).is_err());
+    /// ```
     pub fn new(edit: &EditState) -> Result<Self, ModelError> {
         edit.validate()?;
         if Self::unsupported(edit).any() {

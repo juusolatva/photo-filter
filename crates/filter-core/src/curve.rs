@@ -20,6 +20,19 @@ pub const UNIFORM_BYTES: usize = (2 + LUT_SIZE) * 16;
 /// Piecewise cubic Hermite interpolation with PCHIP (Fritsch–Butland) tangents:
 /// it passes through every control point and never overshoots between them, so
 /// monotone points give a monotone curve.
+///
+/// ```
+/// use filter_core::{curve::Spline, edit::Curve};
+///
+/// let spline = Spline::new(&Curve(vec![[0.0, 0.0], [0.5, 0.8], [0.6, 0.8], [1.0, 1.0]]));
+/// // Every control point is hit exactly.
+/// assert!((spline.eval(0.5) - 0.8).abs() < 1e-6);
+/// // Between two equal points the curve stays flat instead of bulging.
+/// assert!((spline.eval(0.55) - 0.8).abs() < 1e-6);
+/// // Outside [0, 1] it continues along the end tangent.
+/// let [_, slope] = spline.end_slopes();
+/// assert!((spline.eval(1.5) - (1.0 + 0.5 * slope)).abs() < 1e-6);
+/// ```
 #[derive(Clone, Debug)]
 pub struct Spline {
     x: Vec<f64>,
