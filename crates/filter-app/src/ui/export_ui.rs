@@ -3,7 +3,7 @@
 use crate::export::{ExportFormat, ExportResize};
 use eframe::egui;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExportKind {
     #[default]
     Png,

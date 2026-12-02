@@ -110,9 +110,12 @@ fn out_of_range_points_are_grabbed_where_they_are_drawn() {
 fn curve_samples_are_reused_until_the_curve_or_size_changes() {
     let mut cache = None;
     let mut curve = Curve::default();
-    let first = Samples::for_curve(&mut cache, &curve, 64).as_ptr();
-    assert_eq!(Samples::for_curve(&mut cache, &curve, 64).as_ptr(), first);
     assert_eq!(Samples::for_curve(&mut cache, &curve, 64).len(), 65);
+    // Mark the cached samples: an unchanged curve and size must return them
+    // as they are, without sampling the spline again.
+    const MARK: [f32; 2] = [-7.0, -7.0];
+    cache.as_mut().unwrap().line[32] = MARK;
+    assert_eq!(Samples::for_curve(&mut cache, &curve, 64)[32], MARK);
     curve.0.insert(1, [0.5, 0.7]);
     let moved = Samples::for_curve(&mut cache, &curve, 64);
     assert!(

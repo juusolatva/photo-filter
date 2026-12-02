@@ -438,12 +438,28 @@ fn dropped_files_and_side_panel_states_render() {
         window.app.export_settings.kind = kind;
         let text = window.frame();
         assert!(has(&text, line), "{line}: {text:?}");
+        // The TIFF-only line tells the TIFF controls apart from PNG's.
+        let tiff_only = "Uncompressed · camera metadata omitted";
+        assert_eq!(has(&text, tiff_only), kind == ExportKind::Tiff, "{text:?}");
     }
-    window.app.export_settings.png.bit_depth = filter_io::BitDepth::Eight;
-    window.app.export_settings.tiff.bit_depth = filter_io::BitDepth::Eight;
-    for kind in [ExportKind::Png, ExportKind::Tiff] {
-        window.app.export_settings.kind = kind;
-        assert!(has(&window.frame(), "Dither 8-bit output"));
+    // Each format's dither option follows its own bit depth, not the other's.
+    for (eight_bit, other) in [
+        (ExportKind::Png, ExportKind::Tiff),
+        (ExportKind::Tiff, ExportKind::Png),
+    ] {
+        let depth = |kind| {
+            if kind == eight_bit {
+                filter_io::BitDepth::Eight
+            } else {
+                filter_io::BitDepth::Sixteen
+            }
+        };
+        window.app.export_settings.png.bit_depth = depth(ExportKind::Png);
+        window.app.export_settings.tiff.bit_depth = depth(ExportKind::Tiff);
+        window.app.export_settings.kind = eight_bit;
+        assert!(has(&window.frame(), "Dither 8-bit output"), "{eight_bit:?}");
+        window.app.export_settings.kind = other;
+        assert!(!has(&window.frame(), "Dither 8-bit output"), "{other:?}");
     }
 
     window.app.export_settings.resize = ExportResize::LongEdge(16);
