@@ -2,7 +2,7 @@
 //! and atomic publication of a stream of rendered row bands. Rendering the bands
 //! (for example `filter_gpu::TiledRenderer::render_bands`) is the caller's.
 use crate::resize::{ExportResize, ResizeBands};
-use crate::{JpegOptions, PngBitDepth, PngOptions, TiffBitDepth, TiffOptions, WebPOptions};
+use crate::{BitDepth, JpegOptions, PngOptions, TiffOptions, WebPOptions};
 use anyhow::{Result, ensure};
 use filter_core::Cancelled;
 use half::f16;
@@ -38,14 +38,14 @@ impl ExportFormat {
     pub fn label(self) -> &'static str {
         match self {
             Self::Png(options) => match options.bit_depth {
-                PngBitDepth::Eight => "8-bit PNG",
-                PngBitDepth::Sixteen => "16-bit PNG",
+                BitDepth::Eight => "8-bit PNG",
+                BitDepth::Sixteen => "16-bit PNG",
             },
             Self::Jpeg(_) => "JPEG",
             Self::WebP(_) => "Lossless WebP",
             Self::Tiff(options) => match options.bit_depth {
-                TiffBitDepth::Eight => "8-bit TIFF",
-                TiffBitDepth::Sixteen => "16-bit TIFF",
+                BitDepth::Eight => "8-bit TIFF",
+                BitDepth::Sixteen => "16-bit TIFF",
             },
         }
     }

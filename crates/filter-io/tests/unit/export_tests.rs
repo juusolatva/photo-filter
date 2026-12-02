@@ -1,9 +1,8 @@
 use super::{
-    ColorProfile, JpegOptions, PngBitDepth, PngOptions, Result, Seek, TiffBitDepth, TiffOptions,
-    WebPOptions, Write, f16, jpeg_pixel, linear_to_srgb, srgb_to_linear, triangular_noise,
-    write_srgb_png, write_srgb_png_cancellable, write_srgb_tiff, write_srgb_tiff_cancellable,
-    write_srgb8_jpeg, write_srgb8_jpeg_cancellable, write_srgb8_webp, write_srgb8_webp_cancellable,
-    write_srgb16_png, write_srgb16_png_with_exif,
+    BitDepth, ColorProfile, JpegOptions, PngOptions, Result, Seek, TiffOptions, WebPOptions, Write,
+    f16, jpeg_pixel, linear_to_srgb, srgb_to_linear, triangular_noise, write_srgb_png,
+    write_srgb_png_cancellable, write_srgb_tiff, write_srgb_tiff_cancellable, write_srgb8_jpeg,
+    write_srgb8_jpeg_cancellable, write_srgb8_webp, write_srgb8_webp_cancellable,
 };
 use image::ImageDecoder;
 use std::io::Cursor;
@@ -23,7 +22,7 @@ fn tiff_matches_png_at_both_depths_across_bands_strips_and_seeds() {
             .map(f16::from_f32)
         })
         .collect();
-    for bit_depth in [TiffBitDepth::Eight, TiffBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         let mut first_seed = None;
         for seed in [None, Some(0), Some(42)] {
             let mut png = Vec::new();
@@ -34,8 +33,8 @@ fn tiff_matches_png_at_both_depths_across_bands_strips_and_seeds() {
                 None,
                 PngOptions {
                     bit_depth: match bit_depth {
-                        TiffBitDepth::Eight => PngBitDepth::Eight,
-                        TiffBitDepth::Sixteen => PngBitDepth::Sixteen,
+                        BitDepth::Eight => BitDepth::Eight,
+                        BitDepth::Sixteen => BitDepth::Sixteen,
                     },
                     dither_seed: seed,
                 },
@@ -93,8 +92,8 @@ fn tiff_matches_png_at_both_depths_across_bands_strips_and_seeds() {
             }
             if let Some(ref first) = first_seed {
                 match bit_depth {
-                    TiffBitDepth::Eight => assert_ne!(expected.as_bytes(), first),
-                    TiffBitDepth::Sixteen => assert_eq!(expected.as_bytes(), first),
+                    BitDepth::Eight => assert_ne!(expected.as_bytes(), first),
+                    BitDepth::Sixteen => assert_eq!(expected.as_bytes(), first),
                 }
             } else {
                 first_seed = Some(expected.as_bytes().to_vec());
@@ -105,7 +104,7 @@ fn tiff_matches_png_at_both_depths_across_bands_strips_and_seeds() {
 
 #[test]
 fn tiff_preserves_hidden_color_and_alpha_and_clips_nonfinite_samples() {
-    for bit_depth in [TiffBitDepth::Eight, TiffBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         let pixels: Vec<_> = [
             [0.25, 0.25, 0.25, 0.0],
             [0.25, 0.25, 0.25, 0.5],
@@ -130,7 +129,7 @@ fn tiff_preserves_hidden_color_and_alpha_and_clips_nonfinite_samples() {
         .unwrap();
         let image = image::load_from_memory(output.get_ref()).unwrap();
         let expected: Vec<u16> = match bit_depth {
-            TiffBitDepth::Eight => [
+            BitDepth::Eight => [
                 [137, 137, 137, 0],
                 [137, 137, 137, 128],
                 [0; 4],
@@ -142,7 +141,7 @@ fn tiff_preserves_hidden_color_and_alpha_and_clips_nonfinite_samples() {
             .into_iter()
             .map(|v| v * 257)
             .collect(),
-            TiffBitDepth::Sixteen => [
+            BitDepth::Sixteen => [
                 [35199, 35199, 35199, 0],
                 [35199, 35199, 35199, 32768],
                 [0; 4],
@@ -161,7 +160,7 @@ fn tiff_preserves_hidden_color_and_alpha_and_clips_nonfinite_samples() {
 
 #[test]
 fn tiff_rejects_invalid_dimensions_limits_and_pixel_streams() {
-    for bit_depth in [TiffBitDepth::Eight, TiffBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         let options = TiffOptions {
             bit_depth,
             ..Default::default()
@@ -214,7 +213,7 @@ fn tiff_rejects_invalid_dimensions_limits_and_pixel_streams() {
 
 #[test]
 fn tiff_cancellation_interrupts_conversion_and_finalization() {
-    for bit_depth in [TiffBitDepth::Eight, TiffBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         for cancel_at in [1, 4, 8] {
             let mut checkpoints = 0;
             let mut consumed = false;
@@ -281,7 +280,7 @@ fn tiff_propagates_write_seek_finalization_and_flush_errors() {
             }
         }
     }
-    for bit_depth in [TiffBitDepth::Eight, TiffBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         for operation in ["write", "seek", "finalization", "flush"] {
             let error = write_srgb_tiff(
                 FailingOutput {
@@ -414,7 +413,7 @@ fn webp_is_lossless_after_quantization_independent_of_band_boundaries() {
     for seed in [None, Some(0), Some(42)] {
         let expected = image::load_from_memory(&png_bytes(
             PngOptions {
-                bit_depth: PngBitDepth::Eight,
+                bit_depth: BitDepth::Eight,
                 dither_seed: seed,
             },
             vec![Ok(pixels.clone())],
@@ -565,7 +564,7 @@ fn webp_propagates_output_and_flush_failures() {
 #[test]
 fn png8_preserves_straight_color_alpha_and_normalized_metadata() {
     let options = PngOptions {
-        bit_depth: PngBitDepth::Eight,
+        bit_depth: BitDepth::Eight,
         dither_seed: None,
     };
     let directory = tempfile::tempdir().unwrap();
@@ -625,7 +624,7 @@ fn png8_dither_is_seeded_band_independent_and_never_changes_alpha() {
         .map(|i| [0.18, 0.18, 0.18, [0.0, 0.25, 0.5, 1.0][i % 4]].map(f16::from_f32))
         .collect();
     let options = PngOptions {
-        bit_depth: PngBitDepth::Eight,
+        bit_depth: BitDepth::Eight,
         dither_seed: Some(42),
     };
     let decode = |bytes: Vec<u8>| image::load_from_memory(&bytes).unwrap().into_rgba8();
@@ -683,7 +682,7 @@ fn png8_dither_is_seeded_band_independent_and_never_changes_alpha() {
     let decode16 = |seed| {
         image::load_from_memory(&png_bytes(
             PngOptions {
-                bit_depth: PngBitDepth::Sixteen,
+                bit_depth: BitDepth::Sixteen,
                 dither_seed: seed,
             },
             vec![Ok(pixels.clone())],
@@ -709,7 +708,7 @@ fn png8_and_webp_clip_endpoints_and_handle_nonfinite_samples_without_noise() {
     .collect();
     let bytes = png_bytes(
         PngOptions {
-            bit_depth: PngBitDepth::Eight,
+            bit_depth: BitDepth::Eight,
             ..Default::default()
         },
         vec![Ok(pixels
@@ -743,7 +742,7 @@ fn png8_and_webp_clip_endpoints_and_handle_nonfinite_samples_without_noise() {
 #[test]
 fn png_options_reject_bad_metadata_dimensions_and_streams() {
     let oversized = vec![0; crate::MAX_METADATA_BYTES + 1];
-    for bit_depth in [PngBitDepth::Eight, PngBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         let options = PngOptions {
             bit_depth,
             ..Default::default()
@@ -785,7 +784,7 @@ fn png_options_reject_bad_metadata_dimensions_and_streams() {
 
 #[test]
 fn png_cancellation_interrupts_conversion_within_a_band() {
-    for bit_depth in [PngBitDepth::Eight, PngBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         let options = PngOptions {
             bit_depth,
             ..Default::default()
@@ -1173,11 +1172,12 @@ fn oriented_sources_export_and_reload_once_with_camera_metadata() {
                     decoded.source_orientation,
                     Orientation::from_exif(orientation as u8).unwrap()
                 );
-                write_srgb16_png_with_exif(
+                write_srgb_png(
                     std::fs::File::create(&output).unwrap(),
                     decoded.buffer.width(),
                     decoded.buffer.height(),
                     decoded.exif_bytes.as_deref(),
+                    PngOptions::default(),
                     [Ok(decoded.buffer.pixels().to_vec())],
                 )
                 .unwrap();
@@ -1226,18 +1226,26 @@ fn oriented_sources_export_and_reload_once_with_camera_metadata() {
 fn absent_or_unrecognized_orientation_is_preserved_and_metadata_is_bounded() {
     for exif in [source_exif(true, None), source_exif(false, Some(9))] {
         let mut output = Vec::new();
-        write_srgb16_png_with_exif(&mut output, 1, 1, Some(&exif), [Ok(vec![[f16::ONE; 4]])])
-            .unwrap();
+        write_srgb_png(
+            &mut output,
+            1,
+            1,
+            Some(&exif),
+            PngOptions::default(),
+            [Ok(vec![[f16::ONE; 4]])],
+        )
+        .unwrap();
         let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(output)).unwrap();
         assert_eq!(decoder.exif_metadata().unwrap(), Some(exif));
     }
     let mut output = Vec::new();
     let oversized = vec![0; crate::MAX_METADATA_BYTES + 1];
-    let error = write_srgb16_png_with_exif(
+    let error = write_srgb_png(
         &mut output,
         1,
         1,
         Some(&oversized),
+        PngOptions::default(),
         [Ok(vec![[f16::ONE; 4]])],
     )
     .unwrap_err();
@@ -1248,7 +1256,15 @@ fn absent_or_unrecognized_orientation_is_preserved_and_metadata_is_bounded() {
 #[test]
 fn empty_exif_is_omitted_and_malformed_exif_fails_before_writing() {
     let mut output = Vec::new();
-    write_srgb16_png_with_exif(&mut output, 1, 1, Some(&[]), [Ok(vec![[f16::ONE; 4]])]).unwrap();
+    write_srgb_png(
+        &mut output,
+        1,
+        1,
+        Some(&[]),
+        PngOptions::default(),
+        [Ok(vec![[f16::ONE; 4]])],
+    )
+    .unwrap();
     let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(output)).unwrap();
     assert!(decoder.exif_metadata().unwrap().is_none());
     image::DynamicImage::from_decoder(decoder).unwrap();
@@ -1265,9 +1281,15 @@ fn empty_exif_is_omitted_and_malformed_exif_fails_before_writing() {
         bad_value_offset,
     ] {
         let mut output = Vec::new();
-        let error =
-            write_srgb16_png_with_exif(&mut output, 1, 1, Some(&bytes), [Ok(vec![[f16::ONE; 4]])])
-                .unwrap_err();
+        let error = write_srgb_png(
+            &mut output,
+            1,
+            1,
+            Some(&bytes),
+            PngOptions::default(),
+            [Ok(vec![[f16::ONE; 4]])],
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("Invalid source EXIF metadata"));
         assert!(
             output.is_empty(),
@@ -1280,7 +1302,15 @@ fn empty_exif_is_omitted_and_malformed_exif_fails_before_writing() {
 fn png_roundtrip_preserves_depth_color_alpha_and_output_profile() {
     let pixel = [0.25, 0.25, 0.25, 0.5].map(f16::from_f32);
     let mut output = Vec::new();
-    write_srgb16_png(&mut output, 3, 2, [Ok(vec![pixel; 3]), Ok(vec![pixel; 3])]).unwrap();
+    write_srgb_png(
+        &mut output,
+        3,
+        2,
+        None,
+        PngOptions::default(),
+        [Ok(vec![pixel; 3]), Ok(vec![pixel; 3])],
+    )
+    .unwrap();
     let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(&output)).unwrap();
     assert_eq!(decoder.dimensions(), (3, 2));
     assert_eq!(decoder.color_type(), image::ColorType::Rgba16);
@@ -1305,9 +1335,26 @@ fn png_roundtrip_preserves_depth_color_alpha_and_output_profile() {
 }
 #[test]
 fn png_rejects_bad_stream_lengths_and_propagates_producer_errors() {
-    assert!(write_srgb16_png(Vec::new(), 1, 1, [Ok(vec![])]).is_err());
-    assert!(write_srgb16_png(Vec::new(), 1, 1, [Ok(vec![[f16::ONE; 4]; 2])]).is_err());
-    let error =
-        write_srgb16_png(Vec::new(), 1, 1, [Err(anyhow::anyhow!("cancelled"))]).unwrap_err();
+    assert!(write_srgb_png(Vec::new(), 1, 1, None, PngOptions::default(), [Ok(vec![])]).is_err());
+    assert!(
+        write_srgb_png(
+            Vec::new(),
+            1,
+            1,
+            None,
+            PngOptions::default(),
+            [Ok(vec![[f16::ONE; 4]; 2])]
+        )
+        .is_err()
+    );
+    let error = write_srgb_png(
+        Vec::new(),
+        1,
+        1,
+        None,
+        PngOptions::default(),
+        [Err(anyhow::anyhow!("cancelled"))],
+    )
+    .unwrap_err();
     assert_eq!(error.to_string(), "cancelled");
 }

@@ -11,6 +11,7 @@ fn small_tiff_retains_wide_gamut_icc_before_applying_pixel_limits() {
         .write_image(&[255, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
         .unwrap();
     let decoded = decode(&path).unwrap();
+    assert!(decoded.warnings.is_empty(), "{:?}", decoded.warnings);
     assert_eq!(decoded.icc_profile, Some(icc));
     assert_eq!(decoded.source_orientation, Orientation::NoTransforms);
     let p = decoded.buffer.pixels()[0].map(f16::to_f32);

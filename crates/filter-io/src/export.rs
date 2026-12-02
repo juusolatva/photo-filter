@@ -8,9 +8,9 @@ use std::{
     io::{Seek, Write},
 };
 
-/// TIFF channel depth. Both modes preserve straight alpha.
+/// PNG and TIFF channel depth. Both modes preserve straight alpha.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TiffBitDepth {
+pub enum BitDepth {
     Eight,
     #[default]
     Sixteen,
@@ -19,14 +19,14 @@ pub enum TiffBitDepth {
 /// Uncompressed TIFF settings. Dithering affects only 8-bit RGB, never alpha.
 #[derive(Clone, Copy, Debug)]
 pub struct TiffOptions {
-    pub bit_depth: TiffBitDepth,
+    pub bit_depth: BitDepth,
     pub dither_seed: Option<u64>,
 }
 
 impl Default for TiffOptions {
     fn default() -> Self {
         Self {
-            bit_depth: TiffBitDepth::Sixteen,
+            bit_depth: BitDepth::Sixteen,
             dither_seed: Some(0),
         }
     }
@@ -62,8 +62,8 @@ pub fn write_srgb_tiff_cancellable(
     ensure!(!is_cancelled(), filter_core::Cancelled);
     ensure!(width > 0 && height > 0, "Invalid TIFF dimensions");
     let bytes_per_pixel = match options.bit_depth {
-        TiffBitDepth::Eight => 4_u64,
-        TiffBitDepth::Sixteen => 8,
+        BitDepth::Eight => 4_u64,
+        BitDepth::Sixteen => 8,
     };
     ensure!(
         (u64::from(width) * u64::from(height))
@@ -79,7 +79,7 @@ pub fn write_srgb_tiff_cancellable(
         "TIFF output must start at offset zero"
     );
     match options.bit_depth {
-        TiffBitDepth::Eight => write_tiff_strips::<tiff::encoder::colortype::RGB8>(
+        BitDepth::Eight => write_tiff_strips::<tiff::encoder::colortype::RGB8>(
             &mut output,
             (width, height),
             rows_per_strip,
@@ -87,7 +87,7 @@ pub fn write_srgb_tiff_cancellable(
             &mut is_cancelled,
             |pixel, index| straight_srgb8_pixel(pixel, options.dither_seed, index),
         )?,
-        TiffBitDepth::Sixteen => write_tiff_strips::<tiff::encoder::colortype::RGB16>(
+        BitDepth::Sixteen => write_tiff_strips::<tiff::encoder::colortype::RGB16>(
             &mut output,
             (width, height),
             rows_per_strip,
@@ -182,25 +182,17 @@ impl Default for JpegOptions {
     }
 }
 
-/// PNG channel depth. Both modes preserve straight alpha.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PngBitDepth {
-    Eight,
-    #[default]
-    Sixteen,
-}
-
 /// PNG output settings. Dithering affects only 8-bit RGB, never alpha.
 #[derive(Clone, Copy, Debug)]
 pub struct PngOptions {
-    pub bit_depth: PngBitDepth,
+    pub bit_depth: BitDepth,
     pub dither_seed: Option<u64>,
 }
 
 impl Default for PngOptions {
     fn default() -> Self {
         Self {
-            bit_depth: PngBitDepth::Sixteen,
+            bit_depth: BitDepth::Sixteen,
             dither_seed: Some(0),
         }
     }
@@ -461,34 +453,6 @@ fn triangular_noise(seed: u64, sample: u64) -> f32 {
     uniform(0) - uniform(1)
 }
 
-/// Stream row-major straight linear Rec.2020 pixels to a 16-bit RGBA sRGB PNG.
-/// Quantization clips to the initial sRGB output gamut, matching the viewport.
-/// Embeds the output ICC profile without EXIF. Caller owns atomic file publication.
-pub fn write_srgb16_png(
-    output: impl Write,
-    width: u32,
-    height: u32,
-    bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
-) -> Result<()> {
-    write_srgb16_png_with_exif(output, width, height, None, bands)
-}
-
-/// Like [`write_srgb16_png`], preserving source EXIF from [`image::ImageDecoder`].
-/// Pixels must already be oriented. Recognized IFD0 orientation is reset to 1 in
-/// an export-owned copy; all other metadata bytes are retained, including unknown
-/// tags. Missing or unrecognized orientation is left unchanged, as on decode.
-/// Empty EXIF is omitted; malformed nonempty EXIF fails before any output is written.
-/// This does not rewrite other source descriptions (dimensions, thumbnails, etc.).
-pub fn write_srgb16_png_with_exif(
-    output: impl Write,
-    width: u32,
-    height: u32,
-    exif: Option<&[u8]>,
-    bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
-) -> Result<()> {
-    write_srgb_png(output, width, height, exif, PngOptions::default(), bands)
-}
-
 /// Stream already oriented straight linear Rec.2020 bands to RGBA sRGB PNG.
 /// Embeds sRGB ICC and validated, orientation-normalized EXIF. Eight-bit RGB
 /// optionally uses seeded triangular dithering; alpha is rounded without noise.
@@ -522,8 +486,8 @@ pub fn write_srgb_png_cancellable(
     let mut info = png::Info::with_size(width, height);
     info.color_type = png::ColorType::Rgba;
     info.bit_depth = match options.bit_depth {
-        PngBitDepth::Eight => png::BitDepth::Eight,
-        PngBitDepth::Sixteen => png::BitDepth::Sixteen,
+        BitDepth::Eight => png::BitDepth::Eight,
+        BitDepth::Sixteen => png::BitDepth::Sixteen,
     };
     info.icc_profile = Some(Cow::Owned(ColorProfile::new_srgb().encode()?));
     info.exif_metadata = exif.map(Cow::Owned);
@@ -548,14 +512,14 @@ pub fn write_srgb_png_cancellable(
                 bytes.clear();
                 for pixel in chunk {
                     match options.bit_depth {
-                        PngBitDepth::Eight => {
+                        BitDepth::Eight => {
                             bytes.extend_from_slice(&straight_srgb8_pixel(
                                 *pixel,
                                 options.dither_seed,
                                 index,
                             ));
                         }
-                        PngBitDepth::Sixteen => {
+                        BitDepth::Sixteen => {
                             for channel in straight_srgb16_pixel(*pixel) {
                                 bytes.extend_from_slice(&channel.to_be_bytes());
                             }

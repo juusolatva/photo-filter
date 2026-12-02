@@ -438,8 +438,8 @@ fn dropped_files_and_side_panel_states_render() {
         let text = window.frame();
         assert!(has(&text, line), "{line}: {text:?}");
     }
-    window.app.png_options.bit_depth = filter_io::PngBitDepth::Eight;
-    window.app.tiff_options.bit_depth = filter_io::TiffBitDepth::Eight;
+    window.app.png_options.bit_depth = filter_io::BitDepth::Eight;
+    window.app.tiff_options.bit_depth = filter_io::BitDepth::Eight;
     for kind in [ExportKind::Png, ExportKind::Tiff] {
         window.app.export_kind = kind;
         assert!(has(&window.frame(), "Dither 8-bit output"));

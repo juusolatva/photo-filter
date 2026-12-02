@@ -94,6 +94,7 @@ fn huge_regions_have_a_stable_bounded_center_first_working_set() {
 
 fn source(width: u32, height: u32, reverse: bool) -> Arc<DecodedImage> {
     Arc::new(DecodedImage {
+        warnings: Vec::new(),
         buffer: ImageBuffer::new(
             width,
             height,
@@ -612,6 +613,7 @@ fn clipping_source(width: u32) -> Arc<DecodedImage> {
         [2.0, 2.0, 2.0, 0.5],
     ];
     Arc::new(DecodedImage {
+        warnings: Vec::new(),
         buffer: ImageBuffer::new(
             width,
             2,

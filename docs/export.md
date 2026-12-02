@@ -122,8 +122,8 @@ reader before any PNG bytes are written. Malformed headers, directories or value
 offsets fail export with an `Invalid source EXIF metadata` error, leaving an existing
 destination untouched. Structurally valid metadata with missing or unrecognized
 orientation is retained.
-`write_srgb_png_cancellable` also accepts a cancellation predicate. The existing
-`write_srgb16_png_with_exif` and `write_srgb16_png` APIs retain their 16-bit, undithered behavior.
+`write_srgb_png_cancellable` also accepts a cancellation predicate. PNG and TIFF share
+one `BitDepth` setting (default 16-bit, which never dithers).
 
 Workspace tests export and reload PNG/JPEG/WebP sources with each of the eight EXIF
 orientations and both byte orders. They check pixel positions and values, dimensions,
