@@ -2,7 +2,7 @@
 //! input and dialog results. Native file dialogs are never opened.
 use super::{DialogResult, ExportKind, ExportRequest, PhotoApp};
 use crate::export::ExportFormat;
-use crate::resize::ExportResize;
+use crate::export::ExportResize;
 use eframe::egui;
 use filter_core::{
     edit::{EditState, Finishing, GradingWheel, HslBand},

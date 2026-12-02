@@ -107,7 +107,7 @@ pub fn publish(
         .as_file()
         .sync_all()
         .with_context(|| format!("Could not flush {what} file"))?;
-    ensure!(!cancelled(), "Export cancelled");
+    ensure!(!cancelled(), filter_core::Cancelled);
     temporary
         .persist(path)
         .map_err(|e| e.error)

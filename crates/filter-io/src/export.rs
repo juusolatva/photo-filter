@@ -59,7 +59,7 @@ pub fn write_srgb_tiff_cancellable(
     bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<()> {
-    ensure!(!is_cancelled(), "Export cancelled");
+    ensure!(!is_cancelled(), filter_core::Cancelled);
     ensure!(width > 0 && height > 0, "Invalid TIFF dimensions");
     let bytes_per_pixel = match options.bit_depth {
         TiffBitDepth::Eight => 4_u64,
@@ -131,19 +131,19 @@ where
     let mut index = 0;
     let mut strip_samples = image.next_strip_sample_count();
     for band in bands {
-        ensure!(!is_cancelled(), "Export cancelled");
+        ensure!(!is_cancelled(), filter_core::Cancelled);
         let band = band?;
         ensure!(
             band.len() as u64 <= count - index,
             "Too many pixels for TIFF dimensions"
         );
         for chunk in band.chunks(4096) {
-            ensure!(!is_cancelled(), "Export cancelled");
+            ensure!(!is_cancelled(), filter_core::Cancelled);
             for &pixel in chunk {
                 strip.extend(convert(pixel, index));
                 index += 1;
                 if strip.len() as u64 == strip_samples {
-                    ensure!(!is_cancelled(), "Export cancelled");
+                    ensure!(!is_cancelled(), filter_core::Cancelled);
                     image.write_strip(&strip)?;
                     strip.clear();
                     strip_samples = image.next_strip_sample_count();
@@ -152,7 +152,7 @@ where
         }
     }
     ensure!(index == count, "Not enough pixels for TIFF dimensions");
-    ensure!(!is_cancelled(), "Export cancelled");
+    ensure!(!is_cancelled(), filter_core::Cancelled);
     image.finish()?;
     Ok(())
 }
@@ -250,7 +250,7 @@ pub fn write_srgb8_webp_cancellable(
     bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<()> {
-    ensure!(!is_cancelled(), "Export cancelled");
+    ensure!(!is_cancelled(), filter_core::Cancelled);
     ensure!(
         (1..=16384).contains(&width) && (1..=16384).contains(&height),
         "WebP dimensions must be between 1 and 16384"
@@ -266,7 +266,7 @@ pub fn write_srgb8_webp_cancellable(
         .context("Could not allocate WebP RGBA buffer")?;
     let mut remaining = count;
     for band in bands {
-        ensure!(!is_cancelled(), "Export cancelled");
+        ensure!(!is_cancelled(), filter_core::Cancelled);
         let band = band?;
         ensure!(
             band.len() as u64 <= remaining,
@@ -274,7 +274,7 @@ pub fn write_srgb8_webp_cancellable(
         );
         remaining -= band.len() as u64;
         for chunk in band.chunks(4096) {
-            ensure!(!is_cancelled(), "Export cancelled");
+            ensure!(!is_cancelled(), filter_core::Cancelled);
             for &pixel in chunk {
                 let index = rgba.len() as u64 / 4;
                 rgba.extend_from_slice(&straight_srgb8_pixel(pixel, options.dither_seed, index));
@@ -282,13 +282,15 @@ pub fn write_srgb8_webp_cancellable(
         }
     }
     ensure!(remaining == 0, "Not enough pixels for WebP dimensions");
-    ensure!(!is_cancelled(), "Export cancelled");
+    ensure!(!is_cancelled(), filter_core::Cancelled);
     let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut output);
     encoder.set_icc_profile(ColorProfile::new_srgb().encode()?)?;
     if let Some(exif) = exif {
         encoder.set_exif_metadata(exif)?;
     }
-    encoder.write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)?;
+    encoder
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(image_error)?;
     output.flush()?;
     Ok(())
 }
@@ -353,7 +355,7 @@ pub fn write_srgb8_jpeg_cancellable(
     bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<()> {
-    ensure!(!is_cancelled(), "Export cancelled");
+    ensure!(!is_cancelled(), filter_core::Cancelled);
     ensure!(
         width > 0 && height > 0 && width <= 65535 && height <= 65535,
         "JPEG dimensions must be between 1 and 65535"
@@ -376,7 +378,7 @@ pub fn write_srgb8_jpeg_cancellable(
         .map(|c| srgb_to_linear(f32::from(c) / 255.0));
     let mut remaining = count;
     for band in bands {
-        ensure!(!is_cancelled(), "Export cancelled");
+        ensure!(!is_cancelled(), filter_core::Cancelled);
         let band = band?;
         ensure!(
             band.len() as u64 <= remaining,
@@ -384,7 +386,7 @@ pub fn write_srgb8_jpeg_cancellable(
         );
         remaining -= band.len() as u64;
         for chunk in band.chunks(4096) {
-            ensure!(!is_cancelled(), "Export cancelled");
+            ensure!(!is_cancelled(), filter_core::Cancelled);
             for &pixel in chunk {
                 let index = rgb.len() as u64 / 3;
                 rgb.extend_from_slice(&jpeg_pixel(pixel, background, options.dither_seed, index));
@@ -392,14 +394,16 @@ pub fn write_srgb8_jpeg_cancellable(
         }
     }
     ensure!(remaining == 0, "Not enough pixels for JPEG dimensions");
-    ensure!(!is_cancelled(), "Export cancelled");
+    ensure!(!is_cancelled(), filter_core::Cancelled);
     let mut encoder =
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, options.quality);
     encoder.set_icc_profile(ColorProfile::new_srgb().encode()?)?;
     if let Some(exif) = exif {
         encoder.set_exif_metadata(exif)?;
     }
-    encoder.write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)?;
+    encoder
+        .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(image_error)?;
     output.flush()?;
     Ok(())
 }
@@ -512,7 +516,7 @@ pub fn write_srgb_png_cancellable(
     bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
     mut is_cancelled: impl FnMut() -> bool,
 ) -> Result<()> {
-    ensure!(!is_cancelled(), "Export cancelled");
+    ensure!(!is_cancelled(), filter_core::Cancelled);
     ensure!(width > 0 && height > 0, "Invalid PNG dimensions");
     let exif = normalized_exif(exif, crate::MAX_METADATA_BYTES)?;
     let mut info = png::Info::with_size(width, height);
@@ -523,14 +527,16 @@ pub fn write_srgb_png_cancellable(
     };
     info.icc_profile = Some(Cow::Owned(ColorProfile::new_srgb().encode()?));
     info.exif_metadata = exif.map(Cow::Owned);
-    let mut writer = png::Encoder::with_info(output, info)?.write_header()?;
+    let mut writer = png::Encoder::with_info(output, info)
+        .and_then(png::Encoder::write_header)
+        .map_err(png_error)?;
     let mut remaining = u64::from(width) * u64::from(height);
     let mut index = 0_u64;
     {
-        let mut stream = writer.stream_writer()?;
+        let mut stream = writer.stream_writer().map_err(png_error)?;
         let mut bytes = Vec::with_capacity(4096 * 8);
         for band in bands {
-            ensure!(!is_cancelled(), "Export cancelled");
+            ensure!(!is_cancelled(), filter_core::Cancelled);
             let band = band?;
             ensure!(
                 band.len() as u64 <= remaining,
@@ -538,7 +544,7 @@ pub fn write_srgb_png_cancellable(
             );
             remaining -= band.len() as u64;
             for chunk in band.chunks(4096) {
-                ensure!(!is_cancelled(), "Export cancelled");
+                ensure!(!is_cancelled(), filter_core::Cancelled);
                 bytes.clear();
                 for pixel in chunk {
                     match options.bit_depth {
@@ -561,12 +567,31 @@ pub fn write_srgb_png_cancellable(
             }
         }
         ensure!(remaining == 0, "Not enough pixels for PNG dimensions");
-        ensure!(!is_cancelled(), "Export cancelled");
-        stream.finish()?;
+        ensure!(!is_cancelled(), filter_core::Cancelled);
+        stream.finish().map_err(png_error)?;
     }
     // Explicit finish propagates final IEND and flush errors (Drop cannot do that).
-    writer.finish()?;
+    writer.finish().map_err(png_error)?;
     Ok(())
+}
+
+/// image 0.25's `ImageError::IoError` reports the I/O error's own source
+/// rather than the I/O error, dropping a writer's [`filter_core::Cancelled`]
+/// from `anyhow`'s chain; unwrap it. Messages are unchanged.
+fn image_error(error: image::ImageError) -> anyhow::Error {
+    match error {
+        image::ImageError::IoError(error) => error.into(),
+        other => other.into(),
+    }
+}
+/// png 0.18 exposes an I/O error only through the deprecated `cause`, which
+/// hides it from `anyhow`'s source chain; unwrap it so a writer's
+/// [`filter_core::Cancelled`] stays detectable. Messages are unchanged.
+fn png_error(error: png::EncodingError) -> anyhow::Error {
+    match error {
+        png::EncodingError::IoError(error) => error.into(),
+        other => other.into(),
+    }
 }
 
 #[cfg(test)]

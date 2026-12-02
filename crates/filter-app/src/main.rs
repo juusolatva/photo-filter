@@ -14,7 +14,6 @@ mod mixer_ui;
 mod preset_ui;
 mod preview;
 mod probe_ui;
-mod resize;
 mod slider;
 mod snapshot;
 mod view;

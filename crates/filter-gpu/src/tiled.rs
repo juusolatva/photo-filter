@@ -1,6 +1,7 @@
 //! One-tile-per-submit working-space basic adjustments and asynchronous, row-padded readback.
 use crate::stages;
 use anyhow::{Context, Result, bail, ensure};
+use filter_core::Cancelled;
 use filter_core::{
     ImageBuffer,
     cpu_eval::{BasicAdjustments, FinishRows},
@@ -10,9 +11,10 @@ use filter_core::{
 use half::f16;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
+use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
 const PIXEL_BYTES: u64 = 8;
@@ -313,6 +315,77 @@ impl TiledRenderer {
         Ok(view)
     }
 
+    /// Render `source` with `adjustments` as nonempty, full-width row bands, one
+    /// row of `plan`'s tiles per band, top to bottom. Each tile is submitted,
+    /// read back and copied before the next, so at most one is in flight and
+    /// GPU/staging memory stays bounded by the tile size. `on_tile` runs after
+    /// each tile (for progress). Cancellation (checked between and while waiting
+    /// on tiles) yields [`Cancelled`]; a tile readback that takes over 60 s fails.
+    ///
+    /// Polls the device without blocking but waits between polls: call from a
+    /// worker thread, never the UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_bands<'a>(
+        &'a self,
+        device: &'a wgpu::Device,
+        queue: &'a wgpu::Queue,
+        source: &'a ImageBuffer,
+        adjustments: &'a BasicAdjustments,
+        plan: &'a TilePlan,
+        cancel: &'a AtomicBool,
+        mut on_tile: impl FnMut() + 'a,
+    ) -> impl Iterator<Item = Result<Vec<[f16; 4]>>> + 'a {
+        let mut tiles = plan.tiles().peekable();
+        let check = move || -> Result<()> {
+            ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
+            Ok(())
+        };
+        std::iter::from_fn(move || {
+            let first = *tiles.peek()?;
+            let mut band = || -> Result<Vec<[f16; 4]>> {
+                check()?;
+                let width = source.width() as usize;
+                let count = width
+                    .checked_mul(first.height as usize)
+                    .context("Export band dimensions overflow")?;
+                let mut band = Vec::new();
+                band.try_reserve_exact(count)
+                    .context("Could not allocate export row band")?;
+                band.resize(count, [f16::ZERO; 4]);
+                while tiles.peek().is_some_and(|tile| tile.y == first.y) {
+                    check()?;
+                    let tile = tiles.next().expect("peeked tile");
+                    let mut pending =
+                        self.submit_adjusted(device, queue, source, tile, adjustments)?;
+                    let started = Instant::now();
+                    let pixels = loop {
+                        check()?;
+                        device
+                            .poll(wgpu::PollType::Poll)
+                            .context("GPU device poll failed")?;
+                        if let Some(pixels) = pending.try_read()? {
+                            break pixels;
+                        }
+                        ensure!(
+                            started.elapsed() < Duration::from_secs(60),
+                            "GPU tile readback timed out"
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    };
+                    for (row, pixels) in pixels.chunks_exact(tile.width as usize).enumerate() {
+                        let start = row * width + tile.x as usize;
+                        band[start..start + pixels.len()].copy_from_slice(pixels);
+                    }
+                    on_tile();
+                    // One tile per submission and at most one in flight; let UI work
+                    // enter the shared queue.
+                    std::thread::yield_now();
+                }
+                Ok(band)
+            };
+            Some(band())
+        })
+    }
     /// Uploads only this tile, submits one pass and starts map_async. Does not poll or wait.
     /// Keep at most one pending tile per export to bound GPU/staging memory.
     /// Returns an error for non-finite EV or values outside [-5, 5], matching EditState.

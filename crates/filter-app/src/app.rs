@@ -2,7 +2,7 @@ use crate::channel_ui::ChannelUi;
 use crate::clipping::{self, ClippingOverlay};
 use crate::compare::Compare;
 use crate::curve_ui::CurveUi;
-use crate::export::{ExportFormat, ExportJob, ExportResult};
+use crate::export::{ExportFormat, ExportJob, ExportResize, ExportResult};
 use crate::eyedropper::Eyedropper;
 use crate::grading_ui::GradingUi;
 use crate::histogram_ui::HistogramUi;
@@ -12,7 +12,6 @@ use crate::mixer_ui::MixerUi;
 use crate::preset_ui::{Action as PresetAction, PresetUi};
 use crate::preview::{PreviewCallback, RegionPreview, needs_regions};
 use crate::probe_ui::{ProbeUi, source_pixel};
-use crate::resize::ExportResize;
 use crate::view::{Placement, ViewInput, ViewState};
 use anyhow::Context as _;
 use eframe::egui;
@@ -543,14 +542,8 @@ impl PhotoApp {
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let extensions: &[&str] = match format {
-                ExportFormat::Png(_) => &["png"],
-                ExportFormat::Jpeg(_) => &["jpg", "jpeg"],
-                ExportFormat::WebP(_) => &["webp"],
-                ExportFormat::Tiff(_) => &["tif", "tiff"],
-            };
             let path = rfd::FileDialog::new()
-                .add_filter(format.label(), extensions)
+                .add_filter(format.label(), format.extensions())
                 .set_file_name(format!("edited.{}", format.extension()))
                 .save_file();
             let _ = tx.send(DialogResult::Export(Box::new(ExportRequest {

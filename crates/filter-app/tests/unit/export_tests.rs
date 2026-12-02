@@ -1,9 +1,13 @@
 use super::{
-    AtomicBool, AtomicU64, BasicAdjustments, CancelWriter, ExportFormat, ExportResize, Instant,
-    JpegOptions, Ordering, PngBitDepth, PngOptions, ResizeBands, Seek, TiffBitDepth, TiffOptions,
-    TilePlan, WebPOptions, export_image, publish_export,
+    AtomicBool, AtomicU64, BasicAdjustments, ExportFormat, ExportResize, Ordering, TilePlan,
+    export_image,
 };
-use std::io::Write;
+use filter_io::{
+    CancelWriter, JpegOptions, PngBitDepth, PngOptions, ResizeBands, TiffBitDepth, TiffOptions,
+    WebPOptions, publish as publish_export,
+};
+use std::io::{Seek, Write};
+use std::time::Instant;
 
 #[test]
 fn export_requires_an_extension_matching_the_selected_format() {
@@ -113,13 +117,13 @@ fn cancellation_during_encoding_preserves_destination() {
         std::fs::write(&path, b"original").unwrap();
         let cancel = AtomicBool::new(false);
         let result = publish_export(&path, &cancel, |file| {
-            let output = CancelWriter {
-                output: CancelAfterWrite {
+            let output = CancelWriter::new(
+                CancelAfterWrite {
                     file,
                     cancel: &cancel,
                 },
-                cancel: &cancel,
-            };
+                &cancel,
+            );
             let bands = [Ok(vec![[half::f16::ONE; 4]; 17 * 9])];
             match format {
                 ExportFormat::Png(options) => {
@@ -136,7 +140,13 @@ fn cancellation_during_encoding_preserves_destination() {
                 }
             }
         });
-        assert!(result.is_err());
+        // The writer's Cancelled survives each encoder's own error type.
+        let error = result.unwrap_err();
+        assert!(
+            filter_io::is_cancelled(&error),
+            "{format:?}: {:?}",
+            error.chain().map(|e| format!("{e:?}")).collect::<Vec<_>>()
+        );
         assert!(cancel.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
     }
