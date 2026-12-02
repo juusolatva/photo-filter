@@ -225,7 +225,11 @@ analysis using the repository's `SONAR_TOKEN` secret. Scanner packages use a wee
 cache saved only from `main`. The coverage report excludes only the slow
 large-image export regression, which continues to run in the Linux/Windows matrix.
 Unit-test modules live under each crate's `tests/unit` directory so coverage
-excludes their bodies and SonarCloud can detect them as tests. CI passes an
+excludes their bodies and SonarCloud can detect them as tests; long ones are
+split into child modules in a directory of the same name. GPU tests get their
+devices from `filter_gpu::testing` (the `test-support` feature, enabled only
+for tests), which requests the same limits as the app; tests of limit handling
+ask for explicit lower limits. CI passes an
 absolute LCOV path because SonarCloud analyzes each crate as a separate module.
 The scan step pins the SonarCloud URL in its arguments, overriding checked-out
 configuration.

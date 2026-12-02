@@ -523,6 +523,20 @@ impl Finishing {
 impl EditState {
     /// Reset only the controls currently exposed by the basic-adjustment panel.
     /// Preserve curves, clarity, grading, detail, finishing and custom nodes.
+    ///
+    /// ```
+    /// use filter_core::edit::EditState;
+    ///
+    /// let mut edit = EditState::default();
+    /// edit.calibration.exposure = 1.0;
+    /// edit.tone.clarity = 0.3;
+    /// edit.curves.master.0[1][1] = 0.6;
+    /// assert!(!edit.basic_is_neutral());
+    /// edit.reset_basic();
+    /// assert!(edit.basic_is_neutral());
+    /// assert_eq!(edit.tone.clarity, 0.3);
+    /// assert_eq!(edit.curves.master.0[1][1], 0.6);
+    /// ```
     pub fn reset_basic(&mut self) {
         self.calibration = Calibration::default();
         self.tone = Tone {

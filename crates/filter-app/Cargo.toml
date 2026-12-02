@@ -18,6 +18,7 @@ bytemuck.workspace = true
 half.workspace = true
 
 [dev-dependencies]
+filter-gpu = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 image.workspace = true
 png.workspace = true

@@ -11,6 +11,12 @@ anyhow.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 half.workspace = true
+pollster = { workspace = true, optional = true }
+
+[features]
+# Software-adapter device helpers for GPU tests (`filter_gpu::testing`).
+test-support = ["dep:pollster"]
 
 [dev-dependencies]
+filter-gpu = { path = ".", features = ["test-support"] }
 pollster.workspace = true

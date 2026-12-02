@@ -158,22 +158,7 @@ fn unavailable_gpu_explains_without_offering_retry() {
 fn probe_ui_samples_original_pixels_coalesces_and_paints_reserved_space() {
     use half::f16;
     use std::time::{Duration, Instant};
-    let (device, queue) = pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        adapter.request_device(&Default::default()).await.unwrap()
-    });
+    let (device, queue) = filter_gpu::testing::software_device();
     let mut pixels = vec![[f16::ZERO; 4]; 3001];
     pixels[3000] = [0.125, 0.25, 0.5, 0.25].map(f16::from_f32);
     let source = ImageBuffer::new(3001, 1, pixels).unwrap();

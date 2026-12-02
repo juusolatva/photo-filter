@@ -8,20 +8,7 @@ use std::time::{Duration, Instant};
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn tiles_match_untiled_and_cpu_with_straight_alpha_and_unaligned_edges() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = filter_gpu::testing::software_device();
         let (w, h) = (67, 35);
         let image = ImageBuffer::new(
             w,
