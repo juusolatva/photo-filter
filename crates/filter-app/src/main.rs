@@ -8,6 +8,18 @@ mod ui;
 mod view;
 use std::sync::Arc;
 
+/// `std::thread::spawn` with a name, so panics and debuggers say which worker.
+/// Like `spawn`, panics if the OS cannot create the thread.
+pub(crate) fn spawn_named<F>(name: &str, f: F) -> std::thread::JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .unwrap_or_else(|e| panic!("cannot spawn the {name} thread: {e}"))
+}
+
 fn main() -> eframe::Result {
     let mut software = false;
     let mut path = None;

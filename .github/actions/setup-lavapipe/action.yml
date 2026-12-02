@@ -1,0 +1,20 @@
+name: Set up lavapipe
+description: >-
+  Install the Linux build dependencies and Mesa's lavapipe software Vulkan
+  driver, and point the Vulkan loader at it so GPU tests use it.
+runs:
+  using: composite
+  steps:
+    - name: Install Linux dependencies and configure lavapipe
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes --no-install-recommends \
+          pkg-config libwayland-dev libxkbcommon-dev libx11-dev libxrandr-dev \
+          libxi-dev libxcursor-dev libxinerama-dev libegl1-mesa-dev \
+          libvulkan1 mesa-vulkan-drivers
+        install -d -m 700 "$RUNNER_TEMP/xdg-runtime"
+        echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg-runtime" >> "$GITHUB_ENV"
+        lavapipe_icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+        test -f "${lavapipe_icds[0]}"
+        echo "VK_DRIVER_FILES=${lavapipe_icds[0]}" >> "$GITHUB_ENV"

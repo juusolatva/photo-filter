@@ -243,7 +243,7 @@ impl RegionPreview {
         let edge = TILE_EDGE.min(device.limits().max_texture_dimension_2d.saturating_sub(2));
         let (requests, jobs) = mpsc::sync_channel::<Request>(1);
         let (results_tx, results) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
+        crate::spawn_named("region-upload", move || {
             while let Ok(job) = jobs.recv() {
                 let result = renderer
                     .upload_region(&device, &queue, &job.source.buffer, job.border)
