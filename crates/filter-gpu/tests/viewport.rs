@@ -7,20 +7,7 @@ use half::f16;
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn preview_basic_adjustments_encode_and_composite_alpha() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = filter_gpu::testing::software_device();
         for format in [
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -167,28 +154,10 @@ fn preview_basic_adjustments_encode_and_composite_alpha() {
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn oversized_uploads_are_errors_rather_than_panics() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        let (device, queue) = filter_gpu::testing::software_device_with_limits(wgpu::Limits {
+            max_texture_dimension_2d: 64,
+            ..Default::default()
         });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits {
-                    max_texture_dimension_2d: 64,
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .unwrap();
         let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
         let wide = ImageBuffer::new(65, 1, vec![[f16::ONE; 4]; 65]).unwrap();
         let error = renderer.upload(&device, &queue, &wide).err().unwrap();
@@ -200,19 +169,7 @@ fn oversized_uploads_are_errors_rather_than_panics() {
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn curve_tables_upload_only_when_they_change() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = filter_gpu::testing::software_device();
         let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
         let mut edit = EditState::default();
         // Identity curves need no upload.

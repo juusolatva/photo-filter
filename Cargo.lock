@@ -746,6 +746,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "filter-core",
+ "filter-gpu",
  "half",
  "pollster",
  "wgpu",

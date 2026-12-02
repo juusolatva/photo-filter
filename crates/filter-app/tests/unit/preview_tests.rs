@@ -883,30 +883,12 @@ fn check_invalid_tile_uploads_fail(gpu: &Harness, image: &DecodedImage) {
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn full_resolution_regions_match_untiled_and_reject_stale_uploads() {
     let (device, queue, limited_device, limited_queue) = pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
+        let (device, queue) = filter_gpu::testing::software_device();
+        let (limited_device, limited_queue) =
+            filter_gpu::testing::software_device_with_limits(wgpu::Limits {
+                max_texture_dimension_2d: 64,
                 ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-        let (limited_device, limited_queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits {
-                    max_texture_dimension_2d: 64,
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+            });
         (device, queue, limited_device, limited_queue)
     });
     for format in [

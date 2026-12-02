@@ -290,20 +290,7 @@ fn render_tiles(
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn basic_stages_match_cpu_in_f32_and_across_half_float_tiles() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = filter_gpu::testing::software_device();
         let (w, h) = (67, 6);
         let image = test_image(w, h);
         let pixels: Vec<[f32; 4]> = image.pixels().iter().map(|p| p.map(f16::to_f32)).collect();

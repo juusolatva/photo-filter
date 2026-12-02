@@ -74,20 +74,7 @@ fn compare(actual: &Histogram, expected: &Histogram) {
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn histogram_matches_cpu_and_double_buffered_jobs_remain_independent() {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
+        let (device, queue) = filter_gpu::testing::software_device();
         let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
         let image = fixture();
         let source = renderer.upload(&device, &queue, &image).unwrap();
@@ -222,16 +209,10 @@ fn histogram_matches_cpu_and_double_buffered_jobs_remain_independent() {
             );
             assert!(!gpu.is_pending());
         }
-        let (limited_device, _) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_limits: wgpu::Limits {
-                    max_compute_workgroup_storage_size: 0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let (limited_device, _) = filter_gpu::testing::software_device_with_limits(wgpu::Limits {
+            max_compute_workgroup_storage_size: 0,
+            ..Default::default()
+        });
         assert!(GpuHistogram::new(&limited_device).is_err());
     });
 }

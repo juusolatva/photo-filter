@@ -46,23 +46,7 @@ fn compare(actual: ProbeSample, expected: ProbeSample) {
 #[test]
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn source_probe_matches_cpu_bounds_jobs_and_recovers_failed_maps() {
-    let (adapter, device, queue) = pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        let (device, queue) = adapter.request_device(&Default::default()).await.unwrap();
-        (adapter, device, queue)
-    });
+    let (device, queue) = crate::testing::software_device();
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut gpu = GpuProbe::new(&device).unwrap();
     let neutral = BasicAdjustments::default();
@@ -149,13 +133,9 @@ fn source_probe_matches_cpu_bounds_jobs_and_recovers_failed_maps() {
             "retry must not produce validation errors"
         );
     }
-    let (limited, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: wgpu::Limits {
-            max_storage_buffer_binding_size: 16,
-            ..Default::default()
-        },
+    let (limited, _) = crate::testing::software_device_with_limits(wgpu::Limits {
+        max_storage_buffer_binding_size: 16,
         ..Default::default()
-    }))
-    .unwrap();
+    });
     assert!(GpuProbe::new(&limited).is_err());
 }

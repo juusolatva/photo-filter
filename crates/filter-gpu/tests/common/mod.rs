@@ -15,22 +15,7 @@ use std::{
 use wgpu::util::DeviceExt;
 
 pub fn gpu() -> (wgpu::Device, wgpu::Queue) {
-    pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
-                & wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                force_fallback_adapter: true,
-                ..Default::default()
-            })
-            .await
-            .expect("software adapter required");
-        eprintln!("Software GPU: {:?}", adapter.get_info());
-        adapter.request_device(&Default::default()).await.unwrap()
-    })
+    filter_gpu::testing::software_device()
 }
 
 /// Domain `[lo, hi]` on every channel.

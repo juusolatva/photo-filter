@@ -12,6 +12,8 @@ mod probe;
 mod readback;
 mod stages;
 pub use probe::GpuProbe;
+#[cfg(feature = "test-support")]
+pub mod testing;
 mod tiled;
 pub use histogram::GpuHistogram;
 pub use lut::LutCache;
