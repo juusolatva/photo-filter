@@ -356,7 +356,7 @@ impl PhotoApp {
         self.presets.status = "Saving captured preset…".into();
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
-        crate::spawn_named("preset-save-dialog", move || {
+        crate::spawn_named("preset-save", move || {
             let result = rfd::FileDialog::new()
                 .add_filter("Photo Filter preset", &["json"])
                 .set_file_name("edited.pfpreset.json")
