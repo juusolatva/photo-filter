@@ -1,4 +1,5 @@
 //! Whole-preview histograms in output sRGB, before checkerboard or dithering.
+use crate::edit::ModelError;
 use crate::{ImageBuffer, color, cpu_eval::BasicAdjustments};
 use half::f16;
 
@@ -45,9 +46,9 @@ impl Histogram {
         u64::from(self.sampled) + u64::from(self.transparent) + u64::from(self.invalid)
     }
 
-    pub fn from_words(words: &[u32]) -> Result<Self, &'static str> {
+    pub fn from_words(words: &[u32]) -> Result<Self, ModelError> {
         if words.len() != WORDS {
-            return Err("Invalid histogram buffer length");
+            return Err(ModelError("Invalid histogram buffer length".into()));
         }
         let mut result = Self::default();
         for (channel, bins) in result.bins.iter_mut().enumerate() {
@@ -74,7 +75,7 @@ impl Histogram {
             || result.low_pixels > result.sampled
             || result.high_pixels > result.sampled
         {
-            return Err("Inconsistent histogram counters");
+            return Err(ModelError("Inconsistent histogram counters".into()));
         }
         Ok(result)
     }
@@ -87,7 +88,7 @@ impl Histogram {
     pub fn reference_preview(
         image: &ImageBuffer,
         settings: &BasicAdjustments,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, ModelError> {
         let frame = [image.width() as f32, image.height() as f32];
         Self::reference_preview_framed(image, settings, frame)
     }
@@ -98,10 +99,10 @@ impl Histogram {
         image: &ImageBuffer,
         settings: &BasicAdjustments,
         frame: [f32; 2],
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, ModelError> {
         let proxy = [image.width() as f32, image.height() as f32];
         if image.pixels().len() > u32::MAX as usize {
-            return Err("Histogram pixel count exceeds u32");
+            return Err(ModelError("Histogram pixel count exceeds u32".into()));
         }
         let mut result = Self::default();
         for (i, p) in image.pixels().iter().enumerate() {

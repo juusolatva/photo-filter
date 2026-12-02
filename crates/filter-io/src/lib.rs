@@ -98,8 +98,7 @@ pub fn decode(path: &Path) -> Result<DecodedImage> {
     }
     let pixels = convert_to_working(rgba.as_raw(), &source)?;
     Ok(DecodedImage {
-        buffer: ImageBuffer::new(rgba.width(), rgba.height(), pixels)
-            .map_err(anyhow::Error::msg)?,
+        buffer: ImageBuffer::new(rgba.width(), rgba.height(), pixels)?,
         warnings,
         source_orientation,
         icc_profile,

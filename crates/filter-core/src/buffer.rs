@@ -1,3 +1,4 @@
+use crate::edit::ModelError;
 use half::f16;
 
 /// Immutable source storage; alpha is straight, RGB is linear Rec.2020/D65.
@@ -8,12 +9,12 @@ pub struct ImageBuffer {
     pixels: Vec<[f16; 4]>,
 }
 impl ImageBuffer {
-    pub fn new(width: u32, height: u32, pixels: Vec<[f16; 4]>) -> Result<Self, &'static str> {
+    pub fn new(width: u32, height: u32, pixels: Vec<[f16; 4]>) -> Result<Self, ModelError> {
         let count = (width as usize)
             .checked_mul(height as usize)
-            .ok_or("image dimensions overflow")?;
+            .ok_or_else(|| ModelError("image dimensions overflow".into()))?;
         if width == 0 || height == 0 || pixels.len() != count {
-            return Err("invalid image dimensions or pixel count");
+            return Err(ModelError("invalid image dimensions or pixel count".into()));
         }
         Ok(Self {
             width,
