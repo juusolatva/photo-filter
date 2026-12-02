@@ -212,14 +212,12 @@ impl Preset {
                 "preset exceeds {MAX_PRESET_BYTES} bytes"
             )));
         }
-        let raw: Value = serde_json::from_str(json).map_err(|e| ModelError(e.to_string()))?;
-        let preset: Self = match migrate(&raw)? {
-            Some(migrated) => serde_json::from_value(migrated),
-            // Current schema: parse the text again so duplicate keys, which the
-            // `Value` form silently collapses, are rejected.
-            None => serde_json::from_str(json),
-        }
-        .map_err(|e| ModelError(e.to_string()))?;
+        // One parse that rejects duplicate keys, which `Value` would silently
+        // collapse; migration and typed decoding then work on that value, so
+        // every schema version gets the same check.
+        let StrictValue(raw) = serde_json::from_str(json).map_err(|e| ModelError(e.to_string()))?;
+        let raw = migrate(&raw)?.unwrap_or(raw);
+        let preset: Self = serde_json::from_value(raw).map_err(|e| ModelError(e.to_string()))?;
         preset.validate()?;
         Ok(preset)
     }
@@ -242,6 +240,69 @@ impl Preset {
             return Err(ModelError("preset and edit process versions differ".into()));
         }
         edit.apply(&self.patch, sections)
+    }
+}
+
+/// A JSON value that rejects duplicate object keys while it is parsed.
+struct StrictValue(Value);
+impl<'de> Deserialize<'de> for StrictValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor).map(StrictValue)
+    }
+}
+struct StrictVisitor;
+impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite number"))
+    }
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(StrictValue(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let StrictValue(value) = map.next_value()?;
+            match object.entry(key) {
+                serde_json::map::Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
+                serde_json::map::Entry::Occupied(entry) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate key `{}`",
+                        entry.key()
+                    )));
+                }
+            }
+        }
+        Ok(Value::Object(object))
     }
 }
 

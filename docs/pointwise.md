@@ -47,8 +47,12 @@ value, grading lightness and grading balance, accept −1…+1, with zero neutra
 and chroma accept 0…1, channel mixer coefficients −2…+2); invalid values fail
 `EditState::validate`, JSON deserialization, and transactional preset application. This
 establishes the previously deferred v1 control ranges. Presets containing values outside
-those ranges are rejected; there is no silent rescaling. Defringe must be finite and awaits
-its engine definition.
+those ranges are rejected; there is no silent rescaling. Errors name the field (for
+example `tone.shadows must be between -1 and +1`). Defringe, clarity and lateral CA must be
+finite and await their engine definitions. The other unrendered detail and grain fields
+carry only sign constraints: noise reduction, sharpening amount and threshold, and grain
+amount must not be negative; sharpening radius and grain size must be positive; grain
+roughness is 0…1, as for the `FilmGrain` node. Upper bounds wait for the spatial filters.
 
 Nondefault unsupported settings cause `BasicAdjustments::new` to return an error,
 including clarity, detail, grain, defringe and supported-schema custom nodes. Disabled, zero-opacity, and unknown

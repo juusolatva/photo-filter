@@ -282,6 +282,76 @@ impl Color {
         }
     }
 }
+impl Calibration {
+    fn validate_ranges(&self) -> Result<(), ModelError> {
+        within("calibration.exposure", self.exposure, -5.0..=5.0)?;
+        within("calibration.temperature", self.temperature, -1.0..=1.0)?;
+        within("calibration.tint", self.tint, -1.0..=1.0)
+    }
+}
+impl Tone {
+    /// Clarity is not rendered yet and stays finite-only (it is signed).
+    fn validate_ranges(&self) -> Result<(), ModelError> {
+        within("tone.brightness", self.brightness, -1.0..=1.0)?;
+        within("tone.contrast", self.contrast, -1.0..=1.0)?;
+        within("tone.highlights", self.highlights, -1.0..=1.0)?;
+        within("tone.shadows", self.shadows, -1.0..=1.0)?;
+        within("tone.whites", self.whites, -1.0..=1.0)?;
+        within("tone.blacks", self.blacks, -1.0..=1.0)
+    }
+}
+impl Detail {
+    /// Not rendered yet: only sign constraints whose meaning is settled (as for
+    /// `KnownOp::FilmGrain`); upper bounds wait for the spatial filters. Lateral
+    /// CA is signed and stays finite-only.
+    fn validate_ranges(&self) -> Result<(), ModelError> {
+        non_negative("detail.noise_reduction", self.noise_reduction)?;
+        non_negative("detail.sharpening_amount", self.sharpening_amount)?;
+        positive("detail.sharpening_radius", self.sharpening_radius)?;
+        non_negative("detail.sharpening_threshold", self.sharpening_threshold)
+    }
+}
+impl Finishing {
+    fn validate_ranges(&self) -> Result<(), ModelError> {
+        within("finishing.lut_strength", self.lut_strength, 0.0..=1.0)?;
+        within(
+            "finishing.vignette_amount",
+            self.vignette_amount,
+            -1.0..=1.0,
+        )?;
+        within(
+            "finishing.vignette_midpoint",
+            self.vignette_midpoint,
+            0.0..=1.0,
+        )?;
+        within(
+            "finishing.vignette_roundness",
+            self.vignette_roundness,
+            -1.0..=1.0,
+        )?;
+        within(
+            "finishing.vignette_feather",
+            self.vignette_feather,
+            0.0..=1.0,
+        )?;
+        // Grain is not rendered yet; same constraints as `KnownOp::FilmGrain`.
+        non_negative("finishing.grain_amount", self.grain_amount)?;
+        positive("finishing.grain_size", self.grain_size)?;
+        within("finishing.grain_roughness", self.grain_roughness, 0.0..=1.0)
+    }
+}
+fn non_negative(name: &str, value: f32) -> Result<(), ModelError> {
+    if value >= 0.0 {
+        return Ok(());
+    }
+    Err(ModelError(format!("{name} must not be negative")))
+}
+fn positive(name: &str, value: f32) -> Result<(), ModelError> {
+    if value > 0.0 {
+        return Ok(());
+    }
+    Err(ModelError(format!("{name} must be greater than 0")))
+}
 /// Range check for a finite value, naming the offending field.
 fn within(name: &str, value: f32, range: std::ops::RangeInclusive<f32>) -> Result<(), ModelError> {
     if range.contains(&value) {
@@ -354,6 +424,8 @@ impl Validate for Color {
             self.scalars.grading_balance,
             -1.0..=1.0,
         )?;
+        within("color.vibrance", self.scalars.vibrance, -1.0..=1.0)?;
+        within("color.saturation", self.scalars.saturation, -1.0..=1.0)?;
         self.validate_mixer()
     }
 }
@@ -518,51 +590,17 @@ impl EditState {
         if self.crop != CropRect::default() {
             return Err(ModelError("v1 supports only the full-image crop".into()));
         }
+        // Finite checks per field, then each section's ranges, naming the field.
         self.calibration.validate()?;
-        if !(-5.0..=5.0).contains(&self.calibration.exposure) {
-            return Err(ModelError("exposure must be between -5 and +5 EV".into()));
-        }
-        for value in [
-            self.calibration.temperature,
-            self.calibration.tint,
-            self.tone.brightness,
-            self.tone.contrast,
-            self.tone.highlights,
-            self.tone.shadows,
-            self.tone.whites,
-            self.tone.blacks,
-            self.color.scalars.vibrance,
-            self.color.scalars.saturation,
-        ] {
-            if !(-1.0..=1.0).contains(&value) {
-                return Err(ModelError(
-                    "basic adjustments must be between -1 and +1".into(),
-                ));
-            }
-        }
+        self.calibration.validate_ranges()?;
         self.tone.validate()?;
+        self.tone.validate_ranges()?;
         self.curves.validate()?;
         self.color.validate()?;
         self.detail.validate()?;
+        self.detail.validate_ranges()?;
         self.finishing.validate()?;
-        within(
-            "finishing.lut_strength",
-            self.finishing.lut_strength,
-            0.0..=1.0,
-        )?;
-        let f = &self.finishing;
-        within("finishing.vignette_amount", f.vignette_amount, -1.0..=1.0)?;
-        within(
-            "finishing.vignette_midpoint",
-            f.vignette_midpoint,
-            0.0..=1.0,
-        )?;
-        within(
-            "finishing.vignette_roundness",
-            f.vignette_roundness,
-            -1.0..=1.0,
-        )?;
-        within("finishing.vignette_feather", f.vignette_feather, 0.0..=1.0)?;
+        self.finishing.validate_ranges()?;
         if self.custom_stack.len() > MAX_STACK_NODES {
             return Err(ModelError(format!(
                 "custom stack exceeds {MAX_STACK_NODES} nodes"

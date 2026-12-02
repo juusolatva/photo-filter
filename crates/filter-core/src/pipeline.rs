@@ -27,11 +27,33 @@ pub enum ScaleClass {
     Image,
 }
 
-/// Initial typed node schemas; other operations remain opaque until their schema
-/// and implementation are introduced. Known malformed operations are errors.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum KnownOp {
+/// Defines [`KnownOp`] together with its tag list, so a variant can never be
+/// missing from [`KnownOp::TAGS`] (which would silently decode it as an opaque
+/// `FilterOp::Unknown`). Variants must not use `#[serde(rename)]`: the serde
+/// tag is the variant name, and a test checks that.
+macro_rules! known_ops {
+    ($($name:ident { $($field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
+        /// Initial typed node schemas; other operations remain opaque until their
+        /// schema and implementation are introduced. Known malformed operations
+        /// are errors.
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type")]
+        pub enum KnownOp {
+            $($name { $($field: $ty),* },)*
+        }
+        impl KnownOp {
+            /// The serialized `type` tag of every variant, generated with the enum.
+            pub const TAGS: &[&str] = &[$(stringify!($name)),*];
+            /// This operation's serialized `type` tag.
+            pub fn tag(&self) -> &'static str {
+                match self {
+                    $(Self::$name { .. } => stringify!($name),)*
+                }
+            }
+        }
+    };
+}
+known_ops! {
     Levels {
         in_black: f32,
         gamma: f32,
@@ -50,6 +72,10 @@ pub enum KnownOp {
     },
 }
 impl KnownOp {
+    /// Whether `tag` names a typed operation.
+    pub fn is_known_tag(tag: &str) -> bool {
+        Self::TAGS.contains(&tag)
+    }
     pub fn scale(&self) -> ScaleClass {
         match self {
             Self::FilmGrain { .. } => ScaleClass::Pixel,
@@ -111,7 +137,7 @@ impl<'de> Deserialize<'de> for FilterOp {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| serde::de::Error::custom("filter operation needs a string type"))?;
-        if matches!(kind, "Levels" | "ColorMatrix3x3" | "FilmGrain") {
+        if KnownOp::is_known_tag(kind) {
             let op = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
             Ok(Self::Known(op))
         } else {
@@ -154,8 +180,7 @@ impl FilterNode {
             FilterOp::Known(op) => op.validate(),
             FilterOp::Unknown(raw) => {
                 let kind = raw.get("type").and_then(Value::as_str);
-                if kind.is_none() || matches!(kind, Some("Levels" | "ColorMatrix3x3" | "FilmGrain"))
-                {
+                if kind.is_none_or(KnownOp::is_known_tag) {
                     return Err(ModelError("invalid opaque operation type".into()));
                 }
                 Ok(())
