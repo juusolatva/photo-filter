@@ -607,7 +607,12 @@ fn before_after_split_drags_and_space_shows_the_original() {
     assert!(window.app.compare.split.unwrap() < 0.5);
 
     // Holding Space shows the original everywhere, and its presses do not
-    // click a keyboard-focused button: Tab to Reset adjustments first.
+    // click a keyboard-focused button: Tab to Reset adjustments first (enabled
+    // because the edit is not neutral).
+    let mut edit = EditState::default();
+    edit.calibration.exposure = 1.0;
+    window.app.replace_edit(edit.clone());
+    window.frame();
     let reset = window.find("Reset adjustments").center();
     let reset_focused = |window: &Window| {
         window
@@ -623,9 +628,6 @@ fn before_after_split_drags_and_space_shows_the_original() {
         window.shortcut(egui::Modifiers::NONE, egui::Key::Tab);
     }
     assert!(reset_focused(&window), "Tab reaches Reset adjustments");
-    let mut edit = EditState::default();
-    edit.calibration.exposure = 1.0;
-    window.app.replace_edit(edit.clone());
     let space = |pressed, repeat| egui::Event::Key {
         key: egui::Key::Space,
         physical_key: None,
@@ -1007,7 +1009,17 @@ fn color_mixer_drags_and_resets_are_single_undo_steps() {
     let mut window = Window::new(Some(image));
     window.loaded();
     assert!(has(&window.frame(), "Color mixer (HSL)"));
+    // Collapse the open sections above it so its controls fit the test window,
+    // and let the collapse animations settle before reading positions.
+    window.click("Basic adjustments");
+    window.click("Tone curve");
+    for _ in 0..30 {
+        window.frame();
+    }
     window.click("Color mixer (HSL)");
+    for _ in 0..30 {
+        window.frame();
+    }
     // The first "Red" painted is the mixer's band row; its slider is one row below.
     let red = window.find("Red");
     let start = egui::pos2(red.min.x + 40.0, red.center().y + 22.0);
@@ -1260,7 +1272,17 @@ fn color_grading_drags_and_resets_are_single_undo_steps() {
     let mut window = Window::new(Some(image));
     window.loaded();
     assert!(has(&window.frame(), "Color grading"));
+    // Collapse the open sections above it so its controls fit the test window,
+    // and let the collapse animations settle before reading positions.
+    window.click("Basic adjustments");
+    window.click("Tone curve");
+    for _ in 0..30 {
+        window.frame();
+    }
     window.click("Color grading");
+    for _ in 0..30 {
+        window.frame();
+    }
     // "Highlights" is also a tone slider; the wheel tab is painted later.
     let tab = window
         .frame_shapes()

@@ -805,15 +805,18 @@ impl PhotoApp {
         let probe_rect = reserve(ui, ProbeUi::HEIGHT);
         let probe_panel = ui.new_child(egui::UiBuilder::new().max_rect(probe_rect));
         ui.separator();
+        // Edit sections follow the processing order: white balance and channel
+        // mixer, tone, tone curve, color (HSL, vibrance/saturation, grading),
+        // LUT, then vignette. Basic stays first as the most used section.
         self.adjustment_controls(ui);
-        ui.separator();
-        self.mixer_controls(ui);
-        ui.separator();
-        self.grading_controls(ui);
         ui.separator();
         self.channel_controls(ui);
         ui.separator();
         self.curve_controls(ui);
+        ui.separator();
+        self.mixer_controls(ui);
+        ui.separator();
+        self.grading_controls(ui);
         ui.separator();
         self.lut_controls(ui, ctx);
         ui.separator();
@@ -821,10 +824,14 @@ impl PhotoApp {
         ui.separator();
         self.preset_controls(ui, ctx);
         ui.separator();
-        self.export_format_controls(ui);
-        ui.separator();
-        self.export_size_controls(ui);
-        self.export_controls(ui, ctx);
+        egui::CollapsingHeader::new("Export")
+            .default_open(true)
+            .show(ui, |ui| {
+                self.export_format_controls(ui);
+                ui.separator();
+                self.export_size_controls(ui);
+                self.export_controls(ui, ctx);
+            });
         self.histogram.refresh(
             &rs.device,
             &rs.queue,
@@ -835,35 +842,43 @@ impl PhotoApp {
         probe_panel
     }
     fn adjustment_controls(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Basic adjustments");
         let mut changed = false;
-        ui.add_enabled_ui(self.source.is_some(), |ui| {
-            changed |= basic_slider(
-                ui,
-                &mut self.edit.calibration.exposure,
-                -5.0..=5.0,
-                "Exposure EV",
-            );
-            self.eyedropper.show(ui);
-            for (label, value) in [
-                ("Temperature", &mut self.edit.calibration.temperature),
-                ("Tint", &mut self.edit.calibration.tint),
-                ("Brightness", &mut self.edit.tone.brightness),
-                ("Contrast", &mut self.edit.tone.contrast),
-                ("Highlights", &mut self.edit.tone.highlights),
-                ("Shadows", &mut self.edit.tone.shadows),
-                ("Whites", &mut self.edit.tone.whites),
-                ("Blacks", &mut self.edit.tone.blacks),
-                ("Vibrance", &mut self.edit.color.scalars.vibrance),
-                ("Saturation", &mut self.edit.color.scalars.saturation),
-            ] {
-                changed |= basic_slider(ui, value, -1.0..=1.0, label);
-            }
-            if ui.button("Reset adjustments").clicked() {
-                self.edit.reset_basic();
-                changed = true;
-            }
-        });
+        egui::CollapsingHeader::new("Basic adjustments")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add_enabled_ui(self.source.is_some(), |ui| {
+                    changed |= basic_slider(
+                        ui,
+                        &mut self.edit.calibration.exposure,
+                        -5.0..=5.0,
+                        "Exposure EV",
+                    );
+                    self.eyedropper.show(ui);
+                    for (label, value) in [
+                        ("Temperature", &mut self.edit.calibration.temperature),
+                        ("Tint", &mut self.edit.calibration.tint),
+                        ("Brightness", &mut self.edit.tone.brightness),
+                        ("Contrast", &mut self.edit.tone.contrast),
+                        ("Highlights", &mut self.edit.tone.highlights),
+                        ("Shadows", &mut self.edit.tone.shadows),
+                        ("Whites", &mut self.edit.tone.whites),
+                        ("Blacks", &mut self.edit.tone.blacks),
+                        ("Vibrance", &mut self.edit.color.scalars.vibrance),
+                        ("Saturation", &mut self.edit.color.scalars.saturation),
+                    ] {
+                        changed |= basic_slider(ui, value, -1.0..=1.0, label);
+                    }
+                    // Like every section's Reset, disabled while already neutral.
+                    let neutral = self.edit.basic_is_neutral();
+                    if ui
+                        .add_enabled(!neutral, egui::Button::new("Reset adjustments"))
+                        .clicked()
+                    {
+                        self.edit.reset_basic();
+                        changed = true;
+                    }
+                })
+            });
         if changed {
             self.edit_changed();
         }
@@ -929,11 +944,14 @@ impl PhotoApp {
         }
     }
     fn curve_controls(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Tone curve");
         let mut changed = false;
-        ui.add_enabled_ui(self.source.is_some(), |ui| {
-            changed = self.curve_ui.show(ui, &mut self.edit.curves);
-        });
+        egui::CollapsingHeader::new("Tone curve")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add_enabled_ui(self.source.is_some(), |ui| {
+                    changed = self.curve_ui.show(ui, &mut self.edit.curves);
+                });
+            });
         if changed {
             self.edit_changed();
         }
