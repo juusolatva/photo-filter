@@ -30,5 +30,5 @@ impl ClippingOverlay {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/clipping_tests.rs"]
+#[path = "../../tests/unit/clipping_tests.rs"]
 mod tests;

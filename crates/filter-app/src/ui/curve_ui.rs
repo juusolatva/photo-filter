@@ -246,5 +246,5 @@ fn paint(ui: &egui::Ui, rect: egui::Rect, curve: &Curve, channel: Channel, activ
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/curve_ui_tests.rs"]
+#[path = "../../tests/unit/curve_ui_tests.rs"]
 mod tests;

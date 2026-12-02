@@ -132,5 +132,5 @@ fn label(painter: &egui::Painter, anchor: egui::Pos2, align: egui::Align, text: 
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/compare_tests.rs"]
+#[path = "../../tests/unit/compare_tests.rs"]
 mod tests;

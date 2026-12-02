@@ -1,18 +1,19 @@
-use crate::channel_ui::ChannelUi;
-use crate::clipping::{self, ClippingOverlay};
-use crate::compare::Compare;
-use crate::curve_ui::CurveUi;
 use crate::export::{ExportFormat, ExportJob, ExportResize, ExportResult};
-use crate::eyedropper::Eyedropper;
-use crate::grading_ui::GradingUi;
-use crate::histogram_ui::HistogramUi;
 use crate::history::History;
-use crate::lut_ui::{Actions as LutActions, Loaded as LoadedLut, LutUi};
-use crate::mixer_ui::MixerUi;
-use crate::preset_ui::{Action as PresetAction, PresetUi};
-use crate::preview::{PreviewCallback, RegionPreview, needs_regions};
-use crate::probe_ui::{ProbeUi, source_pixel};
-use crate::view::{Placement, ViewInput, ViewState};
+use crate::preview::{Preview, RegionPreview};
+use crate::ui::channel_ui::ChannelUi;
+use crate::ui::clipping::{self, ClippingOverlay};
+use crate::ui::compare::Compare;
+use crate::ui::curve_ui::CurveUi;
+use crate::ui::export_ui::ExportSettings;
+use crate::ui::eyedropper::Eyedropper;
+use crate::ui::grading_ui::GradingUi;
+use crate::ui::histogram_ui::HistogramUi;
+use crate::ui::lut_ui::{Actions as LutActions, Loaded as LoadedLut, LutUi};
+use crate::ui::mixer_ui::MixerUi;
+use crate::ui::preset_ui::{Action as PresetAction, PresetUi};
+use crate::ui::probe_ui::{ProbeUi, source_pixel};
+use crate::view::{ViewInput, ViewState};
 use anyhow::Context as _;
 use eframe::egui;
 use filter_core::{
@@ -21,7 +22,7 @@ use filter_core::{
     edit::{EditState, ModelError},
     preset::Preset,
 };
-use filter_gpu::{FrameUpdates, SourceTexture, ViewportFrame, ViewportRenderer};
+use filter_gpu::{FrameUpdates, ViewportRenderer};
 use filter_io::DecodedImage;
 use std::{
     path::PathBuf,
@@ -58,105 +59,6 @@ struct ExportRequest {
     resize: ExportResize,
 }
 
-/// Viewport rendering state for the current proxy and full-resolution tiles.
-struct Preview {
-    renderer: Arc<ViewportRenderer>,
-    texture: Option<SourceTexture>,
-    frame: Option<ViewportFrame>,
-    updates: FrameUpdates,
-    regions: RegionPreview,
-    proxy_scale: f32,
-    /// Physical x left of which the original is shown; see `Compare`.
-    before_until: f32,
-    /// Viewport-only clipping overlay; see `ClippingOverlay`.
-    clipping: ClippingOverlay,
-}
-impl Preview {
-    /// Upload a new proxy and drop every frame/tile tied to the old image. A
-    /// failed upload leaves the previous image in place.
-    fn replace_source(
-        &mut self,
-        rs: &egui_wgpu::RenderState,
-        source: &ImageBuffer,
-        proxy: &ImageBuffer,
-    ) -> anyhow::Result<()> {
-        let texture = self
-            .renderer
-            .upload(&rs.device, &rs.queue, proxy)?
-            .with_source_size(source.width(), source.height());
-        self.regions.reset();
-        self.frame = None;
-        self.proxy_scale = (proxy.width() as f32 / source.width() as f32)
-            .min(proxy.height() as f32 / source.height() as f32);
-        self.texture = Some(texture);
-        Ok(())
-    }
-
-    /// Paint the proxy, plus refined full-resolution tiles at high zoom.
-    fn paint(
-        &mut self,
-        ui: &egui::Ui,
-        device: &wgpu::Device,
-        viewport: egui::Rect,
-        placement: Placement,
-        source: &Arc<DecodedImage>,
-        adjustments: &BasicAdjustments,
-    ) {
-        let Placement {
-            image,
-            visible,
-            physical_scale,
-        } = placement;
-        let Some(texture) = &self.texture else {
-            return;
-        };
-        if !visible.is_positive() {
-            return;
-        }
-        let dims = egui::vec2(source.buffer.width() as f32, source.buffer.height() as f32);
-        let origin = (visible.min - image.min) / image.size();
-        let extent = visible.size() / image.size();
-        let uv = [origin.x, origin.y, extent.x, extent.y];
-        let frame = self.frame.get_or_insert_with(|| {
-            self.renderer
-                .frame_region_adjusted(device, texture, adjustments, uv)
-        });
-        self.renderer.update_frame(
-            &mut self.updates,
-            frame,
-            adjustments,
-            uv,
-            [0.0, 0.0, 1.0, 1.0],
-        );
-        let mut frames = vec![frame.clone()];
-        if needs_regions(self.proxy_scale, physical_scale) {
-            frames.extend(self.regions.frames(
-                &self.renderer,
-                device,
-                &mut self.updates,
-                source,
-                egui::Rect::from_min_size(
-                    egui::pos2(origin.x * dims.x, origin.y * dims.y),
-                    egui::vec2(extent.x * dims.x, extent.y * dims.y),
-                ),
-                adjustments,
-            ));
-        }
-        self.updates.flush();
-        let callback = PreviewCallback {
-            renderer: self.renderer.clone(),
-            frames,
-            viewport: visible,
-            before_until: self.before_until,
-            clipping: self.clipping,
-            adjustments: adjustments.clone(),
-        };
-        ui.painter()
-            .with_clip_rect(viewport)
-            .add(egui_wgpu::Callback::new_paint_callback(visible, callback));
-    }
-}
-
 /// A basic adjustment slider (neutral at 0); double-click resets it. Typed values
 /// apply once on Enter or focus loss, as one undo step.
 fn basic_slider(
@@ -170,7 +72,7 @@ fn basic_slider(
             .text(label)
             .update_while_editing(false),
     );
-    let reset = crate::slider::double_clicked(ui, &response) && *value != 0.0;
+    let reset = crate::ui::slider::double_clicked(ui, &response) && *value != 0.0;
     if reset {
         *value = 0.0;
     }
@@ -185,21 +87,6 @@ fn reserve(ui: &mut egui::Ui, height: f32) -> egui::Rect {
     .0
 }
 
-fn dither_checkbox(ui: &mut egui::Ui, seed: &mut Option<u64>) {
-    let mut dither = seed.is_some();
-    if ui.checkbox(&mut dither, "Dither 8-bit output").changed() {
-        *seed = dither.then_some(0);
-    }
-}
-
-fn bit_depth_selector(ui: &mut egui::Ui, depth: &mut filter_io::BitDepth) {
-    ui.horizontal(|ui| {
-        ui.label("Bit depth");
-        ui.selectable_value(depth, filter_io::BitDepth::Eight, "8-bit");
-        ui.selectable_value(depth, filter_io::BitDepth::Sixteen, "16-bit");
-    });
-}
-
 const UNDO: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
 const REDO: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
@@ -208,15 +95,6 @@ const REDO: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
 );
 const REDO_ALT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum ExportKind {
-    #[default]
-    Png,
-    Jpeg,
-    WebP,
-    Tiff,
-}
 
 pub struct PhotoApp {
     source: Option<Arc<DecodedImage>>,
@@ -256,12 +134,7 @@ pub struct PhotoApp {
     clipping: ClippingOverlay,
     export: Option<ExportJob>,
     export_status: String,
-    export_kind: ExportKind,
-    jpeg_options: filter_io::JpegOptions,
-    png_options: filter_io::PngOptions,
-    webp_options: filter_io::WebPOptions,
-    tiff_options: filter_io::TiffOptions,
-    export_resize: ExportResize,
+    export_settings: ExportSettings,
 }
 impl PhotoApp {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> anyhow::Result<Self> {
@@ -352,12 +225,7 @@ impl PhotoApp {
             clipping: ClippingOverlay::default(),
             export: None,
             export_status: String::new(),
-            export_kind: ExportKind::default(),
-            jpeg_options: filter_io::JpegOptions::default(),
-            png_options: filter_io::PngOptions::default(),
-            webp_options: filter_io::WebPOptions::default(),
-            tiff_options: filter_io::TiffOptions::default(),
-            export_resize: ExportResize::default(),
+            export_settings: ExportSettings::default(),
         };
         if let Some(path) = path {
             app.open(path);
@@ -385,7 +253,7 @@ impl PhotoApp {
         let (gesture, now) =
             ctx.input(|i| (i.pointer.any_down() || !i.keys_down.is_empty(), i.time));
         let delay = ctx.options(|o| o.input_options.max_double_click_delay);
-        let reset = crate::slider::take_reset(ctx);
+        let reset = crate::ui::slider::take_reset(ctx);
         if self.edit_dirty && !gesture {
             if reset && now - self.last_commit <= delay {
                 self.history.amend(&self.edit);
@@ -531,13 +399,8 @@ impl PhotoApp {
                 return;
             }
         };
-        let format = match self.export_kind {
-            ExportKind::Jpeg => ExportFormat::Jpeg(self.jpeg_options),
-            ExportKind::Png => ExportFormat::Png(self.png_options),
-            ExportKind::WebP => ExportFormat::WebP(self.webp_options),
-            ExportKind::Tiff => ExportFormat::Tiff(self.tiff_options),
-        };
-        let resize = self.export_resize;
+        let format = self.export_settings.format();
+        let resize = self.export_settings.resize;
         self.dialog_open = true;
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
@@ -827,9 +690,11 @@ impl PhotoApp {
         egui::CollapsingHeader::new("Export")
             .default_open(true)
             .show(ui, |ui| {
-                self.export_format_controls(ui);
-                ui.separator();
-                self.export_size_controls(ui);
+                let source = self
+                    .source
+                    .as_ref()
+                    .map(|s| (s.buffer.width(), s.buffer.height()));
+                self.export_settings.show(ui, source);
                 self.export_controls(ui, ctx);
             });
         self.histogram.refresh(
@@ -936,7 +801,7 @@ impl PhotoApp {
         let mut changed = false;
         egui::CollapsingHeader::new("Vignette").show(ui, |ui| {
             ui.add_enabled_ui(self.source.is_some(), |ui| {
-                changed = crate::vignette_ui::show(ui, &mut self.edit.finishing);
+                changed = crate::ui::vignette_ui::show(ui, &mut self.edit.finishing);
             });
         });
         if changed {
@@ -972,80 +837,6 @@ impl PhotoApp {
                 self.edit_dirty = true;
             }
             None => {}
-        }
-    }
-    fn export_format_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Format");
-            ui.selectable_value(&mut self.export_kind, ExportKind::Png, "PNG");
-            ui.selectable_value(&mut self.export_kind, ExportKind::Jpeg, "JPEG");
-            ui.selectable_value(&mut self.export_kind, ExportKind::WebP, "WebP");
-            ui.selectable_value(&mut self.export_kind, ExportKind::Tiff, "TIFF");
-        });
-        match self.export_kind {
-            ExportKind::Jpeg => {
-                ui.add(egui::Slider::new(&mut self.jpeg_options.quality, 1..=100).text("Quality"));
-                ui.horizontal(|ui| {
-                    ui.label("Background");
-                    ui.color_edit_button_srgb(&mut self.jpeg_options.background);
-                });
-                dither_checkbox(ui, &mut self.jpeg_options.dither_seed);
-                ui.label("8-bit sRGB · flattened alpha");
-            }
-            ExportKind::WebP => {
-                dither_checkbox(ui, &mut self.webp_options.dither_seed);
-                ui.label("Lossless 8-bit sRGB · preserves alpha");
-            }
-            ExportKind::Tiff => {
-                use filter_io::BitDepth::Eight;
-                let options = &mut self.tiff_options;
-                bit_depth_selector(ui, &mut options.bit_depth);
-                if options.bit_depth == Eight {
-                    dither_checkbox(ui, &mut options.dither_seed);
-                }
-                ui.label("sRGB · preserves alpha");
-                ui.label("Uncompressed · camera metadata omitted");
-            }
-            ExportKind::Png => {
-                use filter_io::BitDepth::Eight;
-                let options = &mut self.png_options;
-                bit_depth_selector(ui, &mut options.bit_depth);
-                if options.bit_depth == Eight {
-                    dither_checkbox(ui, &mut options.dither_seed);
-                }
-                ui.label("sRGB · preserves alpha");
-            }
-        }
-    }
-    fn export_size_controls(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Size");
-            ui.selectable_value(&mut self.export_resize, ExportResize::Full, "Full");
-            let long_edge = matches!(self.export_resize, ExportResize::LongEdge(_));
-            if ui.selectable_label(long_edge, "Long edge").clicked() && !long_edge {
-                self.export_resize = ExportResize::LongEdge(2048);
-            }
-            let percentage = matches!(self.export_resize, ExportResize::Percentage(_));
-            if ui.selectable_label(percentage, "Percentage").clicked() && !percentage {
-                self.export_resize = ExportResize::Percentage(50);
-            }
-        });
-        match &mut self.export_resize {
-            ExportResize::Full => {}
-            ExportResize::LongEdge(edge) => {
-                ui.add(egui::DragValue::new(edge).range(1..=u32::MAX).suffix(" px"));
-                ui.label("Reduce only; smaller images retain their size.");
-            }
-            ExportResize::Percentage(percent) => {
-                ui.add(egui::Slider::new(percent, 1..=100).suffix("%"));
-            }
-        }
-        if let Some(source) = &self.source
-            && let Ok((width, height)) = self
-                .export_resize
-                .dimensions(source.buffer.width(), source.buffer.height())
-        {
-            ui.label(format!("Output: {width} × {height} px"));
         }
     }
     fn export_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

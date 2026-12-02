@@ -1,23 +1,11 @@
 mod app;
-mod channel_ui;
-mod clipping;
-mod compare;
-mod curve_ui;
 mod export;
-mod eyedropper;
-mod grading_ui;
-mod histogram_ui;
 mod history;
 mod keys;
-mod lut_ui;
-mod mixer_ui;
-mod preset_ui;
 mod preview;
-mod probe_ui;
-mod slider;
 mod snapshot;
+mod ui;
 mod view;
-mod vignette_ui;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {

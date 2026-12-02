@@ -1,8 +1,9 @@
 //! Headless app-shell checks: real egui frames on a software GPU with queued
 //! input and dialog results. Native file dialogs are never opened.
-use super::{DialogResult, ExportKind, ExportRequest, PhotoApp};
+use super::{DialogResult, ExportRequest, PhotoApp};
 use crate::export::ExportFormat;
 use crate::export::ExportResize;
+use crate::ui::export_ui::ExportKind;
 use eframe::egui;
 use filter_core::{
     edit::{EditState, Finishing, GradingWheel, HslBand},
@@ -434,22 +435,22 @@ fn dropped_files_and_side_panel_states_render() {
         (ExportKind::WebP, "Lossless 8-bit sRGB · preserves alpha"),
         (ExportKind::Tiff, "Uncompressed · camera metadata omitted"),
     ] {
-        window.app.export_kind = kind;
+        window.app.export_settings.kind = kind;
         let text = window.frame();
         assert!(has(&text, line), "{line}: {text:?}");
     }
-    window.app.png_options.bit_depth = filter_io::BitDepth::Eight;
-    window.app.tiff_options.bit_depth = filter_io::BitDepth::Eight;
+    window.app.export_settings.png.bit_depth = filter_io::BitDepth::Eight;
+    window.app.export_settings.tiff.bit_depth = filter_io::BitDepth::Eight;
     for kind in [ExportKind::Png, ExportKind::Tiff] {
-        window.app.export_kind = kind;
+        window.app.export_settings.kind = kind;
         assert!(has(&window.frame(), "Dither 8-bit output"));
     }
 
-    window.app.export_resize = ExportResize::LongEdge(16);
+    window.app.export_settings.resize = ExportResize::LongEdge(16);
     let text = window.frame();
     assert!(has(&text, "Reduce only; smaller images retain their size."));
     assert!(has(&text, "Output: 16 × 8 px"));
-    window.app.export_resize = ExportResize::Percentage(50);
+    window.app.export_settings.resize = ExportResize::Percentage(50);
     assert!(has(&window.frame(), "Output: 32 × 16 px"));
 
     // Unsupported adjustments block preview and export with an explanation.
@@ -1213,7 +1214,7 @@ fn vignette_drags_and_resets_are_single_undo_steps() {
     for _ in 0..30 {
         window.frame();
     }
-    let text = crate::mixer_ui::percent(f64::from(dragged));
+    let text = crate::ui::mixer_ui::percent(f64::from(dragged));
     let value_box = window.find(&text).center();
     window.click_at(value_box, egui::PointerButton::Primary);
     window.click_at(value_box, egui::PointerButton::Primary);
@@ -1396,7 +1397,7 @@ fn channel_mixer_monochrome_presets_and_uncheck_are_single_undo_steps() {
     assert!(window.app.edit.color.scalars.monochrome);
 }
 
-fn cube_file(title: &str, invert: bool) -> Box<crate::lut_ui::Loaded> {
+fn cube_file(title: &str, invert: bool) -> Box<crate::ui::lut_ui::Loaded> {
     let mut text = format!("TITLE \"{title}\"\nLUT_3D_SIZE 2\n");
     for b in 0..2 {
         for g in 0..2 {
@@ -1406,12 +1407,12 @@ fn cube_file(title: &str, invert: bool) -> Box<crate::lut_ui::Loaded> {
             }
         }
     }
-    Box::new(crate::lut_ui::Loaded {
+    Box::new(crate::ui::lut_ui::Loaded {
         lut: filter_core::lut::parse_cube(text.as_bytes()).unwrap(),
         file_name: "look.cube".into(),
     })
 }
-fn load_lut(window: &mut Window, generation: u64, file: Box<crate::lut_ui::Loaded>) {
+fn load_lut(window: &mut Window, generation: u64, file: Box<crate::ui::lut_ui::Loaded>) {
     window.send(DialogResult::LutLoad {
         generation,
         result: Some(Ok(file)),

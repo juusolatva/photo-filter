@@ -1,7 +1,7 @@
 //! Color grading: shadows, midtones and highlights wheels as sliders (hue,
 //! chroma, lightness) plus the balance control. A 2D wheel widget can write the
 //! same fields later.
-use crate::mixer_ui::{paint_gradient, percent, swatch};
+use crate::ui::mixer_ui::{paint_gradient, percent, swatch};
 use eframe::egui;
 use filter_core::edit::{Color, GradingWheel};
 use std::sync::OnceLock;
@@ -39,10 +39,10 @@ pub fn chroma_text(value: f64) -> String {
 }
 /// Typed chroma percent back to 0..1.
 pub fn parse_chroma(text: &str) -> Option<f64> {
-    crate::slider::parse_percent(text, 0.0, 1.0)
+    crate::ui::slider::parse_percent(text, 0.0, 1.0)
 }
 fn parse_signed(text: &str) -> Option<f64> {
-    crate::mixer_ui::parse_percent(text)
+    crate::ui::mixer_ui::parse_percent(text)
 }
 /// Whether a wheel differs from its neutral state.
 pub fn wheel_active(wheel: &GradingWheel) -> bool {
@@ -169,7 +169,7 @@ fn slider(
         );
     }
     // Double-click returns a slider to zero.
-    let reset = crate::slider::double_clicked(ui, &response) && *value != 0.0;
+    let reset = crate::ui::slider::double_clicked(ui, &response) && *value != 0.0;
     if reset {
         *value = 0.0;
     }
@@ -210,5 +210,5 @@ fn lightness_track(ui: &mut egui::Ui, rect: egui::Rect) {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/grading_ui_tests.rs"]
+#[path = "../../tests/unit/grading_ui_tests.rs"]
 mod tests;

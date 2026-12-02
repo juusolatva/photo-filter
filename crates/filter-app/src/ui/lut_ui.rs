@@ -165,7 +165,7 @@ pub fn percent(value: f64) -> String {
 }
 /// Typed percent back to a 0..1 strength, limited to the slider range.
 pub fn parse_percent(text: &str) -> Option<f64> {
-    crate::slider::parse_percent(text, 0.0, 1.0)
+    crate::ui::slider::parse_percent(text, 0.0, 1.0)
 }
 
 fn strength_slider(ui: &mut egui::Ui, strength: &mut f32) -> bool {
@@ -177,7 +177,7 @@ fn strength_slider(ui: &mut egui::Ui, strength: &mut f32) -> bool {
             .update_while_editing(false),
     );
     // Double-click returns the slider to full strength.
-    let reset = crate::slider::double_clicked(ui, &response) && *strength != 1.0;
+    let reset = crate::ui::slider::double_clicked(ui, &response) && *strength != 1.0;
     if reset {
         *strength = 1.0;
     }
@@ -185,5 +185,5 @@ fn strength_slider(ui: &mut egui::Ui, strength: &mut f32) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/lut_ui_tests.rs"]
+#[path = "../../tests/unit/lut_ui_tests.rs"]
 mod tests;

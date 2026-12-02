@@ -21,7 +21,7 @@ pub fn percent_text(value: f64) -> String {
 /// Typed percent back to a coefficient, limited to the mixer range.
 pub fn parse_percent(text: &str) -> Option<f64> {
     let limit = f64::from(MIXER_LIMIT);
-    crate::slider::parse_percent(text, -limit, limit)
+    crate::ui::slider::parse_percent(text, -limit, limit)
 }
 pub fn row_sum(row: &[f32; 3]) -> f32 {
     row.iter().sum()
@@ -180,7 +180,7 @@ fn gray_controls(ui: &mut egui::Ui, mixer: &mut Matrix3) -> bool {
         // Double-click restores this channel's luminance weight, its value for
         // the identity mixer.
         let default = SRGB_LUMA[channel];
-        if crate::slider::double_clicked(ui, &response) && (value - default).abs() > 1e-6 {
+        if crate::ui::slider::double_clicked(ui, &response) && (value - default).abs() > 1e-6 {
             value = default;
             set_gray_weight(mixer, channel, value);
             changed = true;
@@ -206,5 +206,5 @@ fn gray_controls(ui: &mut egui::Ui, mixer: &mut Matrix3) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/channel_ui_tests.rs"]
+#[path = "../../tests/unit/channel_ui_tests.rs"]
 mod tests;
