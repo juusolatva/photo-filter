@@ -106,10 +106,11 @@ fn write_tiff_strips<C: tiff::encoder::colortype::ColorType>(
     rows_per_strip: u32,
     bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
     is_cancelled: &mut impl FnMut() -> bool,
-    convert: impl Fn([f16; 4], u64) -> [C::Inner; 4],
+    convert: impl Fn([f16; 4], u64) -> [C::Inner; 4] + Sync,
 ) -> Result<()>
 where
     [C::Inner]: tiff::encoder::TiffValue,
+    C::Inner: Send + Copy,
 {
     // RGB + an explicit extra sample avoids ambiguous alpha interpretation.
     let icc = ColorProfile::new_srgb().encode()?;
@@ -137,19 +138,25 @@ where
             band.len() as u64 <= count - index,
             "Too many pixels for TIFF dimensions"
         );
-        for chunk in band.chunks(4096) {
-            ensure!(!is_cancelled(), filter_core::Cancelled);
-            for &pixel in chunk {
-                strip.extend(convert(pixel, index));
-                index += 1;
-                if strip.len() as u64 == strip_samples {
-                    ensure!(!is_cancelled(), filter_core::Cancelled);
-                    image.write_strip(&strip)?;
-                    strip.clear();
-                    strip_samples = image.next_strip_sample_count();
+        convert_band(
+            &band,
+            index,
+            is_cancelled,
+            &convert,
+            |pixels, is_cancelled| {
+                for pixel in pixels {
+                    strip.extend_from_slice(pixel);
+                    index += 1;
+                    if strip.len() as u64 == strip_samples {
+                        ensure!(!is_cancelled(), filter_core::Cancelled);
+                        image.write_strip(&strip)?;
+                        strip.clear();
+                        strip_samples = image.next_strip_sample_count();
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
     }
     ensure!(index == count, "Not enough pixels for TIFF dimensions");
     ensure!(!is_cancelled(), filter_core::Cancelled);
@@ -265,13 +272,17 @@ pub fn write_srgb8_webp_cancellable(
             "Too many pixels for WebP dimensions"
         );
         remaining -= band.len() as u64;
-        for chunk in band.chunks(4096) {
-            ensure!(!is_cancelled(), filter_core::Cancelled);
-            for &pixel in chunk {
-                let index = rgba.len() as u64 / 4;
-                rgba.extend_from_slice(&straight_srgb8_pixel(pixel, options.dither_seed, index));
-            }
-        }
+        let first = rgba.len() as u64 / 4;
+        convert_band(
+            &band,
+            first,
+            &mut is_cancelled,
+            |pixel, index| straight_srgb8_pixel(pixel, options.dither_seed, index),
+            |pixels, _| {
+                rgba.extend_from_slice(pixels.as_flattened());
+                Ok(())
+            },
+        )?;
     }
     ensure!(remaining == 0, "Not enough pixels for WebP dimensions");
     ensure!(!is_cancelled(), filter_core::Cancelled);
@@ -377,13 +388,17 @@ pub fn write_srgb8_jpeg_cancellable(
             "Too many pixels for JPEG dimensions"
         );
         remaining -= band.len() as u64;
-        for chunk in band.chunks(4096) {
-            ensure!(!is_cancelled(), filter_core::Cancelled);
-            for &pixel in chunk {
-                let index = rgb.len() as u64 / 3;
-                rgb.extend_from_slice(&jpeg_pixel(pixel, background, options.dither_seed, index));
-            }
-        }
+        let first = rgb.len() as u64 / 3;
+        convert_band(
+            &band,
+            first,
+            &mut is_cancelled,
+            |pixel, index| jpeg_pixel(pixel, background, options.dither_seed, index),
+            |pixels, _| {
+                rgb.extend_from_slice(pixels.as_flattened());
+                Ok(())
+            },
+        )?;
     }
     ensure!(remaining == 0, "Not enough pixels for JPEG dimensions");
     ensure!(!is_cancelled(), filter_core::Cancelled);
@@ -498,7 +513,6 @@ pub fn write_srgb_png_cancellable(
     let mut index = 0_u64;
     {
         let mut stream = writer.stream_writer().map_err(png_error)?;
-        let mut bytes = Vec::with_capacity(4096 * 8);
         for band in bands {
             ensure!(!is_cancelled(), filter_core::Cancelled);
             let band = band?;
@@ -507,28 +521,29 @@ pub fn write_srgb_png_cancellable(
                 "Too many pixels for PNG dimensions"
             );
             remaining -= band.len() as u64;
-            for chunk in band.chunks(4096) {
-                ensure!(!is_cancelled(), filter_core::Cancelled);
-                bytes.clear();
-                for pixel in chunk {
-                    match options.bit_depth {
-                        BitDepth::Eight => {
-                            bytes.extend_from_slice(&straight_srgb8_pixel(
-                                *pixel,
-                                options.dither_seed,
-                                index,
-                            ));
+            match options.bit_depth {
+                BitDepth::Eight => convert_band(
+                    &band,
+                    index,
+                    &mut is_cancelled,
+                    |pixel, index| straight_srgb8_pixel(pixel, options.dither_seed, index),
+                    |pixels, _| write_pixels(&mut stream, pixels),
+                )?,
+                BitDepth::Sixteen => convert_band(
+                    &band,
+                    index,
+                    &mut is_cancelled,
+                    |pixel, _| {
+                        let mut bytes = [0; 8];
+                        for (c, channel) in straight_srgb16_pixel(pixel).into_iter().enumerate() {
+                            bytes[c * 2..c * 2 + 2].copy_from_slice(&channel.to_be_bytes());
                         }
-                        BitDepth::Sixteen => {
-                            for channel in straight_srgb16_pixel(*pixel) {
-                                bytes.extend_from_slice(&channel.to_be_bytes());
-                            }
-                        }
-                    }
-                    index += 1;
-                }
-                stream.write_all(&bytes)?;
+                        bytes
+                    },
+                    |pixels, _| write_pixels(&mut stream, pixels),
+                )?,
             }
+            index += band.len() as u64;
         }
         ensure!(remaining == 0, "Not enough pixels for PNG dimensions");
         ensure!(!is_cancelled(), filter_core::Cancelled);
@@ -548,6 +563,50 @@ fn image_error(error: image::ImageError) -> anyhow::Error {
         other => other.into(),
     }
 }
+/// Write converted pixel bytes in order.
+fn write_pixels<const N: usize>(output: &mut impl Write, pixels: &[[u8; N]]) -> Result<()> {
+    output.write_all(pixels.as_flattened())?;
+    Ok(())
+}
+
+/// Pixels converted per cancellation check.
+const CHECK_PIXELS: usize = 4096;
+/// Chunks converted in parallel between hand-offs to the encoder (128 Ki
+/// pixels): bounds both the converted-pixel buffer and how long a cancellation
+/// requested mid-group waits.
+const GROUP_CHUNKS: usize = 32;
+
+/// Convert `band`, whose first pixel has global index `first`, and pass the
+/// results to `emit` in order. Cancellation is checked once per 4096-pixel
+/// chunk, in order, before each group of chunks is converted in parallel, so
+/// the check rate is unchanged and a cancellation stops within a band.
+/// `convert` depends only on the pixel and its index (dithering is seeded by
+/// index), so output is identical to serial conversion.
+fn convert_band<T: Send, F: FnMut() -> bool>(
+    band: &[[f16; 4]],
+    first: u64,
+    is_cancelled: &mut F,
+    convert: impl Fn([f16; 4], u64) -> T + Sync,
+    mut emit: impl FnMut(&[T], &mut F) -> Result<()>,
+) -> Result<()> {
+    use rayon::prelude::*;
+    let mut converted = Vec::new();
+    let group_pixels = CHECK_PIXELS * GROUP_CHUNKS;
+    for (g, group) in band.chunks(group_pixels).enumerate() {
+        for _ in group.chunks(CHECK_PIXELS) {
+            ensure!(!is_cancelled(), filter_core::Cancelled);
+        }
+        let start = first + (g * group_pixels) as u64;
+        group
+            .par_iter()
+            .enumerate()
+            .map(|(i, &pixel)| convert(pixel, start + i as u64))
+            .collect_into_vec(&mut converted);
+        emit(&converted, is_cancelled)?;
+    }
+    Ok(())
+}
+
 /// png 0.18 exposes an I/O error only through the deprecated `cause`, which
 /// hides it from `anyhow`'s source chain; unwrap it so a writer's
 /// [`filter_core::Cancelled`] stays detectable. Messages are unchanged.

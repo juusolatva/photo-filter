@@ -128,3 +128,28 @@ fn decode_rejects_directories_devices_and_named_pipes_without_waiting() {
         assert!(error.to_string().contains("regular file"), "{error:#}");
     }
 }
+
+#[test]
+fn parallel_conversion_is_independent_of_the_thread_count() {
+    // Several 4096-pixel chunks plus a partial one, for RGB and gray layouts.
+    let count = 3 * 4096 + 17;
+    let rgba: Vec<f32> = (0..count * 4)
+        .map(|i| ((i * 37) % 1000) as f32 / 999.0)
+        .collect();
+    for profile in [
+        ColorProfile::new_display_p3(),
+        ColorProfile::new_gray_with_gamma(2.2),
+    ] {
+        let parallel = convert_to_working(&rgba, &profile).unwrap();
+        let serial = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| convert_to_working(&rgba, &profile))
+            .unwrap();
+        assert_eq!(parallel.len(), count);
+        assert_eq!(parallel, serial);
+        // Alpha is copied, not transformed.
+        assert_eq!(parallel[5][3], f16::from_f32(rgba[5 * 4 + 3]));
+    }
+}
