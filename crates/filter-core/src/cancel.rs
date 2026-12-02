@@ -20,7 +20,7 @@ impl Cancelled {
             || error
                 .downcast_ref::<std::io::Error>()
                 .and_then(std::io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<Self>())
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Self>)
     }
     /// An `io::Error` carrying this cancellation, for `Read`/`Write` adapters.
     pub fn io_error() -> std::io::Error {
