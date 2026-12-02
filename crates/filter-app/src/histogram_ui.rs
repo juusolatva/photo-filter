@@ -64,9 +64,10 @@ pub struct HistogramUi {
 }
 impl HistogramUi {
     pub const HEIGHT: f32 = 174.0;
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// Shares `lut_cache` (the viewport's) so a loaded LUT uploads once.
+    pub fn new(device: &wgpu::Device, lut_cache: &filter_gpu::LutCache) -> Self {
         Self {
-            gpu: GpuHistogram::new(device).map_err(|e| format!("{e:#}")),
+            gpu: GpuHistogram::with_lut_cache(device, lut_cache).map_err(|e| format!("{e:#}")),
             state: HistogramState::default(),
             has_source: false,
         }

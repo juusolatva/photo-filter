@@ -20,7 +20,7 @@ struct Job {
 pub struct GpuHistogram {
     pipeline: wgpu::ComputePipeline,
     params: wgpu::Buffer,
-    curves: wgpu::Buffer,
+    curves: super::CurveBuffer,
     lut: crate::lut::FinishingGpu,
     counters: wgpu::Buffer,
     pass_layout: wgpu::BindGroupLayout,
@@ -30,6 +30,10 @@ pub struct GpuHistogram {
 }
 impl GpuHistogram {
     pub fn new(device: &wgpu::Device) -> Result<Self> {
+        Self::with_lut_cache(device, &crate::LutCache::new(device)?)
+    }
+    /// Like [`Self::new`], sharing an existing LUT texture on the same device.
+    pub fn with_lut_cache(device: &wgpu::Device, cache: &crate::LutCache) -> Result<Self> {
         let limits = device.limits();
         ensure!(
             limits.max_buffer_size >= BYTES
@@ -74,13 +78,14 @@ impl GpuHistogram {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let curves = super::curve_buffer(device, "histogram tone curves");
-        let lut = crate::lut::FinishingGpu::new(device, "histogram LUT")?;
+        let curves = super::CurveBuffer::new(device, "histogram tone curves");
+        let lut =
+            crate::lut::FinishingGpu::new(device, "histogram Finishing params", cache.clone());
         let stage_bindings = stages::bind_group(
             device,
             &stage_layout,
             "histogram stage bindings",
-            &curves,
+            &curves.buffer,
             lut.view(),
             lut.params(),
         );
@@ -132,8 +137,10 @@ impl GpuHistogram {
             generation,
             pixels: u64::from(source.width) * u64::from(source.height),
         };
-        self.lut.set(queue, adjustments)?;
+        self.lut.check(adjustments)?;
+        // Queue writes happen only once a readback slot is available.
         Ok(self.readback.submit(device, job, |readback| {
+            self.lut.write(queue, adjustments);
             if self
                 .bindings
                 .as_ref()
@@ -164,7 +171,7 @@ impl GpuHistogram {
                 0,
                 bytemuck::cast_slice(&params_rows(adjustments, source.placement.frame)),
             );
-            super::write_curves(queue, &self.curves, adjustments);
+            self.curves.write(queue, adjustments);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("histogram dispatch and copy"),
             });

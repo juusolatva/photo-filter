@@ -80,9 +80,10 @@ pub struct ProbeUi {
 }
 impl ProbeUi {
     pub const HEIGHT: f32 = 108.0;
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// Shares `lut_cache` (the viewport's) so a loaded LUT uploads once.
+    pub fn new(device: &wgpu::Device, lut_cache: &filter_gpu::LutCache) -> Self {
         Self {
-            gpu: GpuProbe::new(device).map_err(|e| format!("{e:#}")),
+            gpu: GpuProbe::with_lut_cache(device, lut_cache).map_err(|e| format!("{e:#}")),
             state: ProbeState::default(),
         }
     }

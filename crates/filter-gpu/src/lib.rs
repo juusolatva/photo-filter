@@ -14,6 +14,7 @@ mod stages;
 pub use probe::GpuProbe;
 mod tiled;
 pub use histogram::GpuHistogram;
+pub use lut::LutCache;
 pub use tiled::{PendingTile, Tile, TilePlan, TiledRenderer};
 
 /// A `ToneCurves` uniform buffer. Its contents are only read while the
@@ -30,6 +31,45 @@ fn curve_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
 fn write_curves(queue: &wgpu::Queue, buffer: &wgpu::Buffer, adjustments: &BasicAdjustments) {
     if let Some(curves) = adjustments.curves() {
         queue.write_buffer(buffer, 0, bytemuck::cast_slice(curves.uniform_rows()));
+    }
+}
+/// A long-lived `ToneCurves` buffer that skips re-uploading the 16 KiB tables
+/// when they are unchanged: the same snapshot (every repaint) or equal tables
+/// (edits that leave the curves alone).
+struct CurveBuffer {
+    buffer: wgpu::Buffer,
+    uploaded: std::sync::Mutex<Option<std::sync::Arc<curve::CurveLut>>>,
+    uploads: std::sync::atomic::AtomicU64,
+}
+impl CurveBuffer {
+    fn new(device: &wgpu::Device, label: &str) -> Self {
+        Self {
+            buffer: curve_buffer(device, label),
+            uploaded: std::sync::Mutex::new(None),
+            uploads: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+    /// Write active curve tables before a submission that uses `adjustments`.
+    /// Identity curves need no write: the stage is flagged off.
+    fn write(&self, queue: &wgpu::Queue, adjustments: &BasicAdjustments) {
+        let Some(curves) = adjustments.curves() else {
+            return;
+        };
+        let mut uploaded = self
+            .uploaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if uploaded
+            .as_ref()
+            .is_some_and(|old| std::sync::Arc::ptr_eq(old, curves) || **old == **curves)
+        {
+            return;
+        }
+        queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(curves.uniform_rows()));
+        // Holding the Arc keeps ptr_eq safe against address reuse.
+        *uploaded = Some(std::sync::Arc::clone(curves));
+        self.uploads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 /// Devices must bind the 16 KiB curve tables as a uniform.
@@ -72,7 +112,7 @@ pub struct ViewportRenderer {
     layout: wgpu::BindGroupLayout,
     target_is_srgb: bool,
     viewport: wgpu::Buffer,
-    curves: wgpu::Buffer,
+    curves: CurveBuffer,
     finishing: lut::FinishingGpu,
     /// The shared stage group over `curves` and `finishing`, bound for every frame.
     stages: wgpu::BindGroup,
@@ -169,7 +209,8 @@ impl ViewportRenderer {
     /// fixed 65^3 LUT texture.
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> anyhow::Result<Self> {
         ensure_curve_limits(device)?;
-        let finishing = lut::FinishingGpu::new(device, "viewport LUT")?;
+        let finishing =
+            lut::FinishingGpu::new(device, "viewport Finishing params", LutCache::new(device)?);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport bindings"),
             entries: &[
@@ -240,12 +281,12 @@ impl ViewportRenderer {
             contents: bytemuck::cast_slice(&[0.0_f32, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let curves = curve_buffer(device, "viewport tone curves");
+        let curves = CurveBuffer::new(device, "viewport tone curves");
         let stages = stages::bind_group(
             device,
             &stage_layout,
             "viewport stage bindings",
-            &curves,
+            &curves.buffer,
             finishing.view(),
             finishing.params(),
         );
@@ -306,12 +347,23 @@ impl ViewportRenderer {
         queue: &wgpu::Queue,
         adjustments: &BasicAdjustments,
     ) -> anyhow::Result<()> {
-        write_curves(queue, &self.curves, adjustments);
+        self.curves.write(queue, adjustments);
         self.finishing.set(queue, adjustments)
     }
     /// Lattice uploads performed so far (diagnostics and tests).
     pub fn lut_uploads(&self) -> u64 {
         self.finishing.uploads()
+    }
+    /// Tone curve table uploads performed so far (diagnostics and tests).
+    pub fn curve_uploads(&self) -> u64 {
+        self.curves
+            .uploads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// This renderer's LUT texture, to share with a [`GpuHistogram`] or
+    /// [`GpuProbe`] on the same device so a LUT uploads once.
+    pub fn lut_cache(&self) -> LutCache {
+        self.finishing.cache().clone()
     }
     /// Upload a whole image; see [`Self::upload_region`].
     pub fn upload(

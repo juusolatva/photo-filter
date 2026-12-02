@@ -92,66 +92,43 @@ pub(crate) fn write_params(queue: &wgpu::Queue, buffer: &wgpu::Buffer, rows: &Fi
     queue.write_buffer(buffer, 0, bytemuck::cast_slice(rows));
 }
 
-/// Fixed-capacity (65^3) texture and params for a long-lived consumer. Bind
-/// groups hold the view for the consumer's lifetime, so they never go stale: a
-/// smaller LUT uploads into the sub-extent and `textureLoad` never leaves it.
-pub(crate) struct FinishingGpu {
+/// A fixed-capacity (65^3) LUT texture that long-lived consumers on one device
+/// share (the app passes the viewport's cache to its histogram and probe), so a
+/// loaded LUT allocates and uploads once. Bind groups hold the view for the
+/// cache's lifetime, so they never go stale: a smaller LUT uploads into the
+/// sub-extent and `textureLoad` never leaves it.
+///
+/// Sharing is safe on one queue because every consumer writes the lattice it
+/// needs immediately before its own submission: work already submitted keeps
+/// the lattice it was recorded with.
+#[derive(Clone)]
+pub struct LutCache(Arc<Lattice>);
+struct Lattice {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    params: wgpu::Buffer,
     uploaded: Mutex<Option<Arc<CubeLut>>>,
     uploads: AtomicU64,
-    max_dimension: u32,
 }
-impl FinishingGpu {
-    pub(crate) fn new(device: &wgpu::Device, label: &str) -> Result<Self> {
+impl LutCache {
+    /// Fails if the device cannot allocate a 65^3 3D texture.
+    pub fn new(device: &wgpu::Device) -> Result<Self> {
         ensure_lut_limits(device)?;
-        let texture = lut_texture(device, label, LUT_MAX_SIZE as u32);
-        let view = lut_view(&texture);
-        let params = param_buffer(device, label);
-        Ok(Self {
+        let texture = lut_texture(device, "shared LUT", LUT_MAX_SIZE as u32);
+        Ok(Self(Arc::new(Lattice {
+            view: lut_view(&texture),
             texture,
-            view,
-            params,
             uploaded: Mutex::new(None),
             uploads: AtomicU64::new(0),
-            max_dimension: device.limits().max_texture_dimension_3d,
-        })
+        })))
     }
-    pub(crate) fn view(&self) -> &wgpu::TextureView {
-        &self.view
+    /// Lattice uploads performed so far (diagnostics and tests).
+    pub fn uploads(&self) -> u64 {
+        self.0.uploads.load(Ordering::Relaxed)
     }
-    pub(crate) fn params(&self) -> &wgpu::Buffer {
-        &self.params
-    }
-    /// Number of lattice uploads so far.
-    pub(crate) fn uploads(&self) -> u64 {
-        self.uploads.load(Ordering::Relaxed)
-    }
-    #[cfg(test)]
-    pub(crate) fn set_max_dimension(&mut self, max: u32) {
-        self.max_dimension = max;
-    }
-    /// Write the 80-byte Finishing params always, and the lattice only when it
-    /// differs from the last upload (by `Arc`, then by content). Without an active
-    /// LUT the stage is flagged off. On error the LUT stage is flagged off too,
-    /// while the vignette rows are still written.
-    pub(crate) fn set(&self, queue: &wgpu::Queue, adjustments: &BasicAdjustments) -> Result<()> {
-        let mut rows = adjustments.finish_rows();
-        let Some(stage) = adjustments.lut() else {
-            write_params(queue, &self.params, &rows);
-            return Ok(());
-        };
-        let result = ensure_lut_size(stage.lut.size(), self.max_dimension)
-            .map(|()| self.upload(queue, &stage.lut));
-        if result.is_err() {
-            rows[..3].fill([0.0; 4]);
-        }
-        write_params(queue, &self.params, &rows);
-        result
-    }
+    /// Upload `lut` unless it is already resident (by `Arc`, then by content).
     fn upload(&self, queue: &wgpu::Queue, lut: &Arc<CubeLut>) {
         let mut uploaded = self
+            .0
             .uploaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -161,10 +138,71 @@ impl FinishingGpu {
         {
             return;
         }
-        write_lattice(queue, &self.texture, lut);
+        write_lattice(queue, &self.0.texture, lut);
         // Holding the Arc keeps ptr_eq safe against address reuse.
         *uploaded = Some(Arc::clone(lut));
-        self.uploads.fetch_add(1, Ordering::Relaxed);
+        self.0.uploads.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// One consumer's Finishing params over a (possibly shared) [`LutCache`].
+pub(crate) struct FinishingGpu {
+    cache: LutCache,
+    params: wgpu::Buffer,
+    max_dimension: u32,
+}
+impl FinishingGpu {
+    pub(crate) fn new(device: &wgpu::Device, label: &str, cache: LutCache) -> Self {
+        Self {
+            cache,
+            params: param_buffer(device, label),
+            max_dimension: device.limits().max_texture_dimension_3d,
+        }
+    }
+    pub(crate) fn view(&self) -> &wgpu::TextureView {
+        &self.cache.0.view
+    }
+    pub(crate) fn params(&self) -> &wgpu::Buffer {
+        &self.params
+    }
+    pub(crate) fn cache(&self) -> &LutCache {
+        &self.cache
+    }
+    /// Number of lattice uploads to the cache so far.
+    pub(crate) fn uploads(&self) -> u64 {
+        self.cache.uploads()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_max_dimension(&mut self, max: u32) {
+        self.max_dimension = max;
+    }
+    /// Reject a lattice the device cannot hold. Never panics or writes.
+    pub(crate) fn check(&self, adjustments: &BasicAdjustments) -> Result<()> {
+        match adjustments.lut() {
+            Some(stage) => ensure_lut_size(stage.lut.size(), self.max_dimension),
+            None => Ok(()),
+        }
+    }
+    /// Write the 80-byte Finishing params always, and the lattice only when it
+    /// is not already resident. Without an active LUT, or for a lattice that
+    /// fails [`Self::check`], the LUT stage is flagged off while the vignette
+    /// rows are still written. Call right before the submission that uses them.
+    pub(crate) fn write(&self, queue: &wgpu::Queue, adjustments: &BasicAdjustments) {
+        let mut rows = adjustments.finish_rows();
+        if let Some(stage) = adjustments.lut() {
+            if self.check(adjustments).is_ok() {
+                self.cache.upload(queue, &stage.lut);
+            } else {
+                rows[..3].fill([0.0; 4]);
+            }
+        }
+        write_params(queue, &self.params, &rows);
+    }
+    /// [`Self::write`], reporting a lattice beyond the device limit as an error.
+    pub(crate) fn set(&self, queue: &wgpu::Queue, adjustments: &BasicAdjustments) -> Result<()> {
+        let checked = self.check(adjustments);
+        self.write(queue, adjustments);
+        checked
     }
 }
 

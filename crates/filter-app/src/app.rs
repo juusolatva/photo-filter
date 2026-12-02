@@ -283,6 +283,7 @@ impl PhotoApp {
             ViewportRenderer::new(&rs.device, rs.target_format)
                 .context("Could not create the viewport renderer")?,
         );
+        let lut_cache = renderer.lut_cache();
         let regions = RegionPreview::new(
             renderer.clone(),
             rs.device.clone(),
@@ -325,8 +326,8 @@ impl PhotoApp {
                 before_until: 0.0,
                 clipping: ClippingOverlay::default(),
             },
-            histogram: HistogramUi::new(&rs.device),
-            probe: ProbeUi::new(&rs.device),
+            histogram: HistogramUi::new(&rs.device, &lut_cache),
+            probe: ProbeUi::new(&rs.device, &lut_cache),
             load_tx,
             load_rx,
             dialog_tx,

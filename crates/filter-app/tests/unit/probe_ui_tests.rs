@@ -179,7 +179,7 @@ fn probe_ui_samples_original_pixels_coalesces_and_paints_reserved_space() {
     let source = ImageBuffer::new(3001, 1, pixels).unwrap();
     let neutral = BasicAdjustments::default();
     let bright = BasicAdjustments::exposure(1.0).unwrap();
-    let mut probe = ProbeUi::new(&device);
+    let mut probe = ProbeUi::new(&device, &filter_gpu::LutCache::new(&device).unwrap());
     for (pixel, settings) in [
         ([0, 0], &neutral),
         ([3000, 0], &bright),

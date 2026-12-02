@@ -13,9 +13,10 @@ use crate::{
         rec2020_to_oklab_perturbed, relative_white_balance, srgb_to_linear, transform,
     },
     curve::CurveLut,
-    edit::{Calibration, Curves, Detail, EditState, ModelError, Tone},
+    edit::{EditState, ModelError},
     grading::{self, GRADE_ROWS, HSL_ROWS},
-    lut::{CubeLut, LutSlot, any_nonfinite3},
+    lut::{CubeLut, any_nonfinite3},
+    preset::Sections,
 };
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -72,6 +73,8 @@ pub struct BasicAdjustments {
     lut: Option<LutStage>,
     /// Finishing vignette; `None` at amount 0.
     vignette: Option<VignetteStage>,
+    /// `FinishParams` rows, derived once from `lut` and `vignette`.
+    finish: FinishRows,
 }
 impl Default for BasicAdjustments {
     fn default() -> Self {
@@ -79,48 +82,32 @@ impl Default for BasicAdjustments {
     }
 }
 impl BasicAdjustments {
+    /// Edit sections holding active effects this renderer does not implement yet
+    /// (clarity, defringe, detail, grain, enabled custom-stack nodes). Parameters
+    /// of an inactive effect (sharpening radius at amount 0, grain size at amount 0)
+    /// are inert. Calibration and curves always render. Allocation-free.
+    pub fn unsupported(edit: &EditState) -> Sections {
+        let detail = &edit.detail;
+        Sections {
+            tone: edit.tone.clarity != 0.0,
+            color: edit.color.scalars.defringe != 0.0,
+            detail: detail.lateral_ca != [0.0; 2]
+                || detail.noise_reduction != 0.0
+                || detail.sharpening_amount != 0.0,
+            finishing: edit.finishing.grain_amount != 0.0,
+            custom_stack: edit
+                .custom_stack
+                .iter()
+                .any(|n| n.effective_enabled() && n.opacity > 0.0),
+            ..Sections::NONE
+        }
+    }
     /// Compile only the basic stages. Reject active effects not implemented by this
-    /// renderer rather than silently dropping them. Opaque unknown nodes stay muted.
+    /// renderer rather than silently dropping them (see [`Self::unsupported`]).
+    /// Opaque unknown nodes stay muted.
     pub fn new(edit: &EditState) -> Result<Self, ModelError> {
         edit.validate()?;
-        let mut unsupported = edit.clone();
-        unsupported.calibration = Calibration::default();
-        unsupported.tone = Tone {
-            clarity: edit.tone.clarity,
-            ..Default::default()
-        };
-        unsupported.curves = Curves::default();
-        unsupported.color.scalars.vibrance = 0.0;
-        unsupported.color.scalars.saturation = 0.0;
-        unsupported.color.hsl = Default::default();
-        unsupported.color.grading = Default::default();
-        unsupported.color.scalars.grading_balance = 0.0;
-        unsupported.color.scalars.channel_mixer = EditState::default().color.scalars.channel_mixer;
-        unsupported.color.scalars.monochrome = false;
-        // Sub-parameters of an inactive effect are inert, so they don't make an
-        // edit unrenderable. Active sharpening (and other detail) stays rejected.
-        if edit.detail.sharpening_amount == 0.0 {
-            let neutral = Detail::default();
-            unsupported.detail.sharpening_radius = neutral.sharpening_radius;
-            unsupported.detail.sharpening_threshold = neutral.sharpening_threshold;
-        }
-        // The LUT and vignette render (see `finish_rows`); nonzero grain stays
-        // rejected.
-        let neutral = EditState::default().finishing;
-        if edit.finishing.grain_amount == 0.0 {
-            unsupported.finishing.grain_size = neutral.grain_size;
-            unsupported.finishing.grain_roughness = neutral.grain_roughness;
-        }
-        unsupported.finishing.lut = LutSlot::None;
-        unsupported.finishing.lut_strength = neutral.lut_strength;
-        unsupported.finishing.vignette_amount = neutral.vignette_amount;
-        unsupported.finishing.vignette_midpoint = neutral.vignette_midpoint;
-        unsupported.finishing.vignette_roundness = neutral.vignette_roundness;
-        unsupported.finishing.vignette_feather = neutral.vignette_feather;
-        unsupported
-            .custom_stack
-            .retain(|n| n.effective_enabled() && n.opacity > 0.0);
-        if unsupported != EditState::default() {
+        if Self::unsupported(edit).any() {
             return Err(ModelError(
                 "edit contains effects outside the basic renderer".into(),
             ));
@@ -192,11 +179,13 @@ impl BasicAdjustments {
             feather: f.vignette_feather,
             crop: edit.crop.0,
         });
+        let finish = finish_rows(lut.as_ref(), vignette.as_ref());
         Ok(Self {
             rows,
             curves,
             lut,
             vignette,
+            finish,
         })
     }
     /// Exposure-only snapshot. Like EditState, accepts finite EV in [-5, 5].
@@ -231,39 +220,16 @@ impl BasicAdjustments {
     /// neutral snapshot and no LUT or vignette is active. Callers must not decide
     /// neutrality from `uniform_rows()` alone.
     pub fn is_neutral(&self) -> bool {
+        static NEUTRAL_ROWS: std::sync::OnceLock<BasicRows> = std::sync::OnceLock::new();
         self.lut.is_none()
             && self.vignette.is_none()
-            && self.rows == Self::default().rows
             && self.curves.is_none()
+            && self.rows == *NEUTRAL_ROWS.get_or_init(|| Self::default().rows)
     }
     /// `FinishParams` rows for the GPU, from which the CPU stages also read their
-    /// parameters so both sides use identical f32 values.
+    /// parameters so both sides use identical f32 values. Computed once in `new`.
     pub fn finish_rows(&self) -> FinishRows {
-        let mut rows = [[0.0; 4]; FINISH_ROWS];
-        if let Some(stage) = &self.lut {
-            let (min, max) = (stage.lut.domain_min(), stage.lut.domain_max());
-            let inv = std::array::from_fn::<f32, 3, _>(|c| 1.0 / (max[c] - min[c]));
-            rows[0] = [min[0], min[1], min[2], stage.strength];
-            rows[1] = [max[0], max[1], max[2], 1.0];
-            rows[2] = [inv[0], inv[1], inv[2], (stage.lut.size() - 1) as f32];
-        }
-        if let Some(v) = &self.vignette {
-            // Ramp over normalized radius: starts at `midpoint * (1 - feather)` and
-            // ends at `midpoint + (1 - midpoint) * feather`, at least
-            // VIGNETTE_MIN_RAMP wide. Computed in f64, narrowed once.
-            let (m, f) = (f64::from(v.midpoint), f64::from(v.feather));
-            let lo = m * (1.0 - f);
-            let hi = (m + (1.0 - m) * f).max(lo + f64::from(VIGNETTE_MIN_RAMP));
-            let [l, t, r, b] = v.crop.map(f64::from);
-            rows[3] = [v.amount, lo as f32, (1.0 / (hi - lo)) as f32, v.roundness];
-            rows[4] = [
-                ((l + r) * 0.5) as f32,
-                ((t + b) * 0.5) as f32,
-                (2.0 / (r - l)) as f32,
-                (2.0 / (b - t)) as f32,
-            ];
-        }
-        rows
+        self.finish
     }
 
     /// Position-independent evaluation. Only valid without an active vignette;
@@ -425,6 +391,36 @@ impl BasicAdjustments {
 pub fn pixel_uv(x: u32, y: u32, frame: [f32; 2]) -> [f32; 2] {
     [(x as f32 + 0.5) / frame[0], (y as f32 + 0.5) / frame[1]]
 }
+/// `FinishParams` rows for the active LUT and vignette stages (zero rows when
+/// a stage is skipped). See [`BasicAdjustments::finish_rows`].
+fn finish_rows(lut: Option<&LutStage>, vignette: Option<&VignetteStage>) -> FinishRows {
+    let mut rows = [[0.0; 4]; FINISH_ROWS];
+    if let Some(stage) = lut {
+        let (min, max) = (stage.lut.domain_min(), stage.lut.domain_max());
+        let inv = std::array::from_fn::<f32, 3, _>(|c| 1.0 / (max[c] - min[c]));
+        rows[0] = [min[0], min[1], min[2], stage.strength];
+        rows[1] = [max[0], max[1], max[2], 1.0];
+        rows[2] = [inv[0], inv[1], inv[2], (stage.lut.size() - 1) as f32];
+    }
+    if let Some(v) = vignette {
+        // Ramp over normalized radius: starts at `midpoint * (1 - feather)` and
+        // ends at `midpoint + (1 - midpoint) * feather`, at least
+        // VIGNETTE_MIN_RAMP wide. Computed in f64, narrowed once.
+        let (m, f) = (f64::from(v.midpoint), f64::from(v.feather));
+        let lo = m * (1.0 - f);
+        let hi = (m + (1.0 - m) * f).max(lo + f64::from(VIGNETTE_MIN_RAMP));
+        let [l, t, r, b] = v.crop.map(f64::from);
+        rows[3] = [v.amount, lo as f32, (1.0 / (hi - lo)) as f32, v.roundness];
+        rows[4] = [
+            ((l + r) * 0.5) as f32,
+            ((t + b) * 0.5) as f32,
+            (2.0 / (r - l)) as f32,
+            (2.0 / (b - t)) as f32,
+        ];
+    }
+    rows
+}
+
 /// See [`BasicAdjustments::vignette_gain`]. `v` and `crop` are `finish_rows()`
 /// rows 3 and 4. Radius is 1 at the crop corners: an ellipse following the crop
 /// at roundness 0, a circle at +1 and a rounded square (max norm) at -1.

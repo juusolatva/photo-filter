@@ -129,6 +129,70 @@ fn renderer_rejects_invalid_controls_and_unimplemented_active_effects() {
 }
 
 #[test]
+fn unsupported_reports_exactly_the_sections_with_unimplemented_active_effects() {
+    use filter_core::preset::Sections;
+    let check = |f: fn(&mut EditState), expected: Sections| {
+        let mut edit = EditState::default();
+        f(&mut edit);
+        assert_eq!(BasicAdjustments::unsupported(&edit), expected);
+        assert_eq!(BasicAdjustments::new(&edit).is_err(), expected.any());
+    };
+    let none = Sections::NONE;
+    check(|_| {}, none);
+    check(|e| e.tone.clarity = 0.2, Sections { tone: true, ..none });
+    check(
+        |e| e.color.scalars.defringe = 0.2,
+        Sections {
+            color: true,
+            ..none
+        },
+    );
+    check(
+        |e| e.detail.lateral_ca = [0.1, 0.0],
+        Sections {
+            detail: true,
+            ..none
+        },
+    );
+    check(
+        |e| e.detail.noise_reduction = 0.1,
+        Sections {
+            detail: true,
+            ..none
+        },
+    );
+    check(
+        |e| e.detail.sharpening_amount = 0.1,
+        Sections {
+            detail: true,
+            ..none
+        },
+    );
+    check(
+        |e| e.finishing.grain_amount = 0.1,
+        Sections {
+            finishing: true,
+            ..none
+        },
+    );
+    // Everything the renderer implements.
+    check(
+        |e| {
+            e.calibration.exposure = 1.0;
+            e.tone.contrast = 0.3;
+            e.curves.master.0[1][1] = 0.6;
+            e.color.scalars.saturation = 0.2;
+            e.color.scalars.monochrome = true;
+            e.color.hsl[0].hue = 0.2;
+            e.color.grading[0].chroma = 0.2;
+            e.finishing.vignette_amount = -0.4;
+            e.finishing.lut_strength = 0.5;
+        },
+        none,
+    );
+}
+
+#[test]
 fn inactive_sharpening_and_grain_parameters_are_inert() {
     let mut edit = EditState::default();
     edit.detail.sharpening_radius = 2.0;

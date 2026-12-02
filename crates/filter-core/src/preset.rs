@@ -32,6 +32,15 @@ pub struct Sections {
     pub custom_stack: bool,
 }
 impl Sections {
+    pub const NONE: Self = Self {
+        calibration: false,
+        tone: false,
+        curves: false,
+        color: false,
+        detail: false,
+        finishing: false,
+        custom_stack: false,
+    };
     pub const ALL: Self = Self {
         calibration: true,
         tone: true,
@@ -41,6 +50,10 @@ impl Sections {
         finishing: true,
         custom_stack: true,
     };
+    /// Whether any section is selected.
+    pub fn any(&self) -> bool {
+        *self != Self::NONE
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

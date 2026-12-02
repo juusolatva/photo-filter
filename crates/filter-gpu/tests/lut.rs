@@ -436,3 +436,115 @@ fn probe_with_lut_matches_cpu_and_caches_the_lattice() {
     }
     assert_eq!(probe.lut_uploads(), 1);
 }
+
+#[test]
+#[ignore = "requires a Vulkan/DX12/Metal software adapter"]
+fn viewport_histogram_and_probe_share_one_lut_texture() {
+    let (device, queue) = gpu();
+    let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let cache = renderer.lut_cache();
+    let mut histogram = GpuHistogram::with_lut_cache(&device, &cache).unwrap();
+    let mut probe = GpuProbe::with_lut_cache(&device, &cache).unwrap();
+    let image = image(24, 6);
+    let source = renderer.upload(&device, &queue, &image).unwrap();
+    let look = Arc::new(film_lut(33, SHIFTED));
+    let other = Arc::new(film_lut(17, UNIT));
+    let check_viewport = |settings: &BasicAdjustments| {
+        let actual = render_viewport(&device, &queue, &renderer, &image, settings);
+        for y in 0..6 {
+            for x in 0..24 {
+                let expected = expected_viewport(settings, &image, x, y);
+                for c in 0..3 {
+                    let got = i32::from(actual[(y * 24 + x) * 4 + c]);
+                    assert!(
+                        (got - expected[c]).abs() <= 1,
+                        "({x},{y}): {got} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    };
+
+    // One LUT used by all three consumers uploads once.
+    let shared = adjustments(&look, 1.0);
+    check_viewport(&shared);
+    assert!(
+        histogram
+            .try_submit(&device, &queue, &source, &shared, 1)
+            .unwrap()
+    );
+    let actual = collect_histogram(&mut histogram, &device);
+    assert_eq!(
+        actual.bins,
+        Histogram::reference_preview(&image, &shared).unwrap().bins
+    );
+    assert!(probe.try_submit(
+        &device,
+        &queue,
+        [0.2, 0.5, 0.9, 1.0],
+        [0, 0],
+        [1, 1],
+        &shared,
+        1
+    ));
+    assert_eq!(cache.uploads(), 1);
+    assert_eq!(renderer.lut_uploads(), 1);
+    assert_eq!(histogram.lut_uploads(), 1);
+
+    // A histogram job for another LUT is submitted, then the viewport switches the
+    // shared texture back before the job is collected: each keeps its own lattice.
+    let different = adjustments(&other, 1.0);
+    assert!(
+        histogram
+            .try_submit(&device, &queue, &source, &different, 2)
+            .unwrap()
+    );
+    check_viewport(&shared);
+    let actual = collect_histogram(&mut histogram, &device);
+    assert_eq!(
+        actual.bins,
+        Histogram::reference_preview(&image, &different)
+            .unwrap()
+            .bins
+    );
+    assert_eq!(cache.uploads(), 3);
+}
+
+#[test]
+#[ignore = "requires a Vulkan/DX12/Metal software adapter"]
+fn reused_tile_resources_follow_snapshot_changes_between_tiles() {
+    use filter_gpu::TilePlan;
+    let (device, queue) = gpu();
+    let image = image(40, 24);
+    let renderer = TiledRenderer::new(&device);
+    let lut = Arc::new(film_lut(17, SHIFTED));
+    let mut curved = lut_edit(&lut, 0.7);
+    curved.curves.master.0 = vec![[0.0, 0.1], [0.5, 0.4], [1.0, 0.9]];
+    // Different curves, Finishing params and LUT presence, cycled per tile.
+    let snapshots = [
+        graded(&lut, 1.0),
+        adjustments(&lut, 0.0),
+        BasicAdjustments::new(&curved).unwrap(),
+        graded(&lut, 0.4),
+    ];
+    // 40x24 with edge 16 mixes interior and smaller edge tiles.
+    let plan = TilePlan::new(40, 24, &device.limits(), 16).unwrap();
+    for (i, tile) in plan.tiles().enumerate() {
+        let settings = &snapshots[i % snapshots.len()];
+        let mut pending = renderer
+            .submit_adjusted(&device, &queue, &image, tile, settings)
+            .unwrap();
+        let data = read_tile(&device, &mut pending);
+        for (row, data) in data.chunks_exact(tile.width as usize).enumerate() {
+            for (col, got) in data.iter().enumerate() {
+                let (x, y) = (tile.x as usize + col, tile.y as usize + row);
+                let source = image.pixels()[y * 40 + x].map(f16::to_f32);
+                compare_stored(
+                    settings.pixel(source),
+                    got.map(f16::to_f32),
+                    &format!("tile {i} ({x},{y})"),
+                );
+            }
+        }
+    }
+}
