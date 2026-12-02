@@ -410,6 +410,8 @@ Not implemented: grain, halation, gamut compression, crop editing and the spatia
 
 * **Done Criteria:** All Layer 1 filters work smoothly in preview. Image-scale filters match full-res export at fit zoom, and pixel-scale filters match export exactly in the 100% region view. Golden-image tests cover every spatial filter.
 
+Side panel status (2026-12-02): sections follow the processing order (Basic, Channel mixer, Tone curve, Color mixer, Color grading, Look, Vignette, then Presets and Export) and all collapse, with Basic, Tone curve and Export open initially. Reset adjustments is disabled while neutral, like the other Reset buttons. Widgets live under `filter-app/src/ui/`, and export settings are `ui::export_ui::ExportSettings`. The curve editor caches its sampled line, and draws control points with outputs outside 0..1 pinned to the plot edge as triangles pointing toward their value, where they can be grabbed.
+
 ### Phase 4: Composable Custom Stack & Preset Ecosystem
 * **Deliverables:**
   * Dynamic `Vec<FilterNode>` custom stack with insertion points (reorder, enable/disable, opacity, blend modes: Normal, Multiply, Screen, Overlay, Soft Light in the specified blend space).

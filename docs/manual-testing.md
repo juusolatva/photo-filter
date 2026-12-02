@@ -29,6 +29,7 @@ a transparent PNG, a sharp pixel grid and a photo larger than 36 MP ready.
 - [ ] Click to add points, drag them past their neighbors and the plot edges; points keep their order and stay inside the plot, and endpoints only move vertically.
 - [ ] Double-click and right-click interior points to remove them; endpoints cannot be removed.
 - [ ] Edit Red, Green and Blue; only that tint changes. Switch tabs; each keeps its own curve. **Reset curve** resets the selected channel only.
+- [ ] Apply a preset whose curve has an output above 1 or below 0; the point shows as a triangle at the top or bottom edge, and dragging it brings it back into range.
 - [ ] At 100%, while tiles refine, and with Before/after split, curves match the proxy without seams. Exports match the preview.
 - [ ] Undo/redo each point drag and click. Apply a preset containing curves; the plot shows them.
 
