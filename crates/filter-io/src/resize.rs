@@ -226,7 +226,7 @@ impl<I: Iterator<Item = Result<Vec<Pixel>>>> Iterator for ResizeBands<'_, I> {
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Relaxed), "Export cancelled");
+    ensure!(!cancel.load(Ordering::Relaxed), filter_core::Cancelled);
     Ok(())
 }
 

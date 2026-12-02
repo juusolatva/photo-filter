@@ -200,7 +200,7 @@ impl GpuHistogram {
                     .iter()
                     .map(|b| u32::from_le_bytes(*b))
                     .collect();
-                let histogram = Histogram::from_words(&words).map_err(anyhow::Error::msg)?;
+                let histogram = Histogram::from_words(&words)?;
                 ensure!(
                     histogram.total_pixels() == job.pixels,
                     "Histogram pixel total differs from source"

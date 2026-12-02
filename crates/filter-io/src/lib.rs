@@ -10,15 +10,21 @@ mod export;
 pub mod file;
 pub mod lut;
 pub mod preset;
+pub mod resize;
+mod write;
 pub use export::{
-    JpegOptions, PngBitDepth, PngOptions, TiffBitDepth, TiffOptions, WebPOptions, write_srgb_png,
+    BitDepth, JpegOptions, PngOptions, TiffOptions, WebPOptions, write_srgb_png,
     write_srgb_png_cancellable, write_srgb_tiff, write_srgb_tiff_cancellable, write_srgb8_jpeg,
-    write_srgb8_jpeg_cancellable, write_srgb8_webp, write_srgb8_webp_cancellable, write_srgb16_png,
-    write_srgb16_png_with_exif,
+    write_srgb8_jpeg_cancellable, write_srgb8_webp, write_srgb8_webp_cancellable,
 };
+pub use resize::{ExportResize, ResizeBands};
+pub use write::{CancelWriter, ExportFormat, is_cancelled, publish, write_export};
 
 pub struct DecodedImage {
     pub buffer: ImageBuffer,
+    /// Decode caveats to show the user (for example, a LUT-based ICC profile
+    /// whose conversion may clamp extended-range values). Empty when none.
+    pub warnings: Vec<String>,
     pub source_orientation: Orientation,
     pub icc_profile: Option<Vec<u8>>,
     pub exif_bytes: Option<Vec<u8>>,
@@ -83,16 +89,17 @@ pub fn decode(path: &Path) -> Result<DecodedImage> {
         }
         None => ColorProfile::new_srgb(),
     };
+    let mut warnings = Vec::new();
     if source.lut_a_to_b_perceptual.is_some()
         || source.lut_a_to_b_colorimetric.is_some()
         || source.lut_a_to_b_saturation.is_some()
     {
-        eprintln!("ICC LUT profile: color conversion may clamp extended-range values");
+        warnings.push("ICC LUT profile: color conversion may clamp extended-range values".into());
     }
     let pixels = convert_to_working(rgba.as_raw(), &source)?;
     Ok(DecodedImage {
-        buffer: ImageBuffer::new(rgba.width(), rgba.height(), pixels)
-            .map_err(anyhow::Error::msg)?,
+        buffer: ImageBuffer::new(rgba.width(), rgba.height(), pixels)?,
+        warnings,
         source_orientation,
         icc_profile,
         exif_bytes,

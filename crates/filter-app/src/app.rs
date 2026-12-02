@@ -2,7 +2,7 @@ use crate::channel_ui::ChannelUi;
 use crate::clipping::{self, ClippingOverlay};
 use crate::compare::Compare;
 use crate::curve_ui::CurveUi;
-use crate::export::{ExportFormat, ExportJob, ExportResult};
+use crate::export::{ExportFormat, ExportJob, ExportResize, ExportResult};
 use crate::eyedropper::Eyedropper;
 use crate::grading_ui::GradingUi;
 use crate::histogram_ui::HistogramUi;
@@ -12,7 +12,6 @@ use crate::mixer_ui::MixerUi;
 use crate::preset_ui::{Action as PresetAction, PresetUi};
 use crate::preview::{PreviewCallback, RegionPreview, needs_regions};
 use crate::probe_ui::{ProbeUi, source_pixel};
-use crate::resize::ExportResize;
 use crate::view::{Placement, ViewInput, ViewState};
 use anyhow::Context as _;
 use eframe::egui;
@@ -193,11 +192,11 @@ fn dither_checkbox(ui: &mut egui::Ui, seed: &mut Option<u64>) {
     }
 }
 
-fn bit_depth_selector<T: PartialEq>(ui: &mut egui::Ui, depth: &mut T, eight: T, sixteen: T) {
+fn bit_depth_selector(ui: &mut egui::Ui, depth: &mut filter_io::BitDepth) {
     ui.horizontal(|ui| {
         ui.label("Bit depth");
-        ui.selectable_value(depth, eight, "8-bit");
-        ui.selectable_value(depth, sixteen, "16-bit");
+        ui.selectable_value(depth, filter_io::BitDepth::Eight, "8-bit");
+        ui.selectable_value(depth, filter_io::BitDepth::Sixteen, "16-bit");
     });
 }
 
@@ -543,14 +542,8 @@ impl PhotoApp {
         let tx = self.dialog_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let extensions: &[&str] = match format {
-                ExportFormat::Png(_) => &["png"],
-                ExportFormat::Jpeg(_) => &["jpg", "jpeg"],
-                ExportFormat::WebP(_) => &["webp"],
-                ExportFormat::Tiff(_) => &["tif", "tiff"],
-            };
             let path = rfd::FileDialog::new()
-                .add_filter(format.label(), extensions)
+                .add_filter(format.label(), format.extensions())
                 .set_file_name(format!("edited.{}", format.extension()))
                 .save_file();
             let _ = tx.send(DialogResult::Export(Box::new(ExportRequest {
@@ -665,6 +658,10 @@ impl PhotoApp {
             proxy.width(),
             proxy.height()
         );
+        for warning in &source.warnings {
+            self.status.push_str(" · ");
+            self.status.push_str(warning);
+        }
         self.source = Some(source);
         self.presets = PresetUi::default();
         self.lut_ui.reset();
@@ -982,9 +979,9 @@ impl PhotoApp {
                 ui.label("Lossless 8-bit sRGB · preserves alpha");
             }
             ExportKind::Tiff => {
-                use filter_io::TiffBitDepth::{Eight, Sixteen};
+                use filter_io::BitDepth::Eight;
                 let options = &mut self.tiff_options;
-                bit_depth_selector(ui, &mut options.bit_depth, Eight, Sixteen);
+                bit_depth_selector(ui, &mut options.bit_depth);
                 if options.bit_depth == Eight {
                     dither_checkbox(ui, &mut options.dither_seed);
                 }
@@ -992,9 +989,9 @@ impl PhotoApp {
                 ui.label("Uncompressed · camera metadata omitted");
             }
             ExportKind::Png => {
-                use filter_io::PngBitDepth::{Eight, Sixteen};
+                use filter_io::BitDepth::Eight;
                 let options = &mut self.png_options;
-                bit_depth_selector(ui, &mut options.bit_depth, Eight, Sixteen);
+                bit_depth_selector(ui, &mut options.bit_depth);
                 if options.bit_depth == Eight {
                     dither_checkbox(ui, &mut options.dither_seed);
                 }

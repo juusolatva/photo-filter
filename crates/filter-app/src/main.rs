@@ -14,7 +14,6 @@ mod mixer_ui;
 mod preset_ui;
 mod preview;
 mod probe_ui;
-mod resize;
 mod slider;
 mod snapshot;
 mod view;
@@ -44,21 +43,7 @@ fn main() -> eframe::Result {
         eprintln!("The image renderer needs Vulkan, DX12 or Metal; GL is unsupported.");
         std::process::exit(2);
     }
-    setup.device_descriptor = Arc::new(|adapter| {
-        let supported = adapter.limits();
-        let limits = wgpu::Limits {
-            max_texture_dimension_2d: supported.max_texture_dimension_2d,
-            max_buffer_size: supported.max_buffer_size,
-            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-            ..Default::default()
-        };
-        wgpu::DeviceDescriptor {
-            label: Some("shared UI and filter device"),
-            required_limits: limits,
-            required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
-            ..Default::default()
-        }
-    });
+    setup.device_descriptor = Arc::new(filter_gpu::device_descriptor);
     if software {
         // eframe enumerates native adapters, so explicitly select the software device.
         setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {

@@ -14,6 +14,14 @@ PNG/JPEG/WebP retain validated source EXIF; TIFF omits it and explicitly writes 
 The chosen format must match the filename: `.png`, `.jpg`/`.jpeg`, `.webp`, or `.tif`/`.tiff`,
 case insensitive. The native save dialog confirms existing destinations.
 
+The pipeline is headless and split by crate, so a command-line front end can reuse it:
+`filter_gpu::TiledRenderer::render_bands` renders full-width row bands one tile at a time,
+and `filter_io::write_export` reduces (`filter_io::ExportResize`/`ResizeBands`), encodes and
+publishes them atomically. The desktop app's `ExportJob` only runs the two on a worker thread
+and reports progress. Cancellation is the typed `filter_core::Cancelled` error, recognized
+through any wrapping by `filter_io::is_cancelled`, so a genuine failure that races a cancel
+request is still reported as a failure.
+
 JPEG composites straight alpha against a user-selectable sRGB background (default white).
 The background is converted to linear sRGB and composited with the rendered linear RGB
 before output transfer and quantization; a half-transparent black pixel over white is
@@ -114,8 +122,8 @@ reader before any PNG bytes are written. Malformed headers, directories or value
 offsets fail export with an `Invalid source EXIF metadata` error, leaving an existing
 destination untouched. Structurally valid metadata with missing or unrecognized
 orientation is retained.
-`write_srgb_png_cancellable` also accepts a cancellation predicate. The existing
-`write_srgb16_png_with_exif` and `write_srgb16_png` APIs retain their 16-bit, undithered behavior.
+`write_srgb_png_cancellable` also accepts a cancellation predicate. PNG and TIFF share
+one `BitDepth` setting (default 16-bit, which never dithers).
 
 Workspace tests export and reload PNG/JPEG/WebP sources with each of the eight EXIF
 orientations and both byte orders. They check pixel positions and values, dimensions,

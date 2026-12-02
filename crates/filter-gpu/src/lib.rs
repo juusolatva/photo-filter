@@ -17,6 +17,23 @@ pub use histogram::GpuHistogram;
 pub use lut::LutCache;
 pub use tiled::{PendingTile, Tile, TilePlan, TiledRenderer};
 
+/// The device the renderers need: default limits, raised to the adapter's
+/// texture size and buffer limits so large images tile less, and no optional
+/// features (every texture is `Rgba16Float`, read with `textureLoad`).
+pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    let supported = adapter.limits();
+    wgpu::DeviceDescriptor {
+        label: Some("shared UI and filter device"),
+        required_limits: wgpu::Limits {
+            max_texture_dimension_2d: supported.max_texture_dimension_2d,
+            max_buffer_size: supported.max_buffer_size,
+            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// A `ToneCurves` uniform buffer. Its contents are only read while the
 /// adjustment parameters flag active curves, so it may start zeroed.
 fn curve_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
@@ -218,7 +235,8 @@ impl ViewportRenderer {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        // Read with textureLoad only; no sampler filters it.
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },

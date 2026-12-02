@@ -1,9 +1,13 @@
 use super::{
-    AtomicBool, AtomicU64, BasicAdjustments, CancelWriter, ExportFormat, ExportResize, Instant,
-    JpegOptions, Ordering, PngBitDepth, PngOptions, ResizeBands, Seek, TiffBitDepth, TiffOptions,
-    TilePlan, WebPOptions, export_image, publish_export,
+    AtomicBool, AtomicU64, BasicAdjustments, ExportFormat, ExportResize, Ordering, TilePlan,
+    export_image,
 };
-use std::io::Write;
+use filter_io::{
+    BitDepth, CancelWriter, JpegOptions, PngOptions, ResizeBands, TiffOptions, WebPOptions,
+    publish as publish_export,
+};
+use std::io::{Seek, Write};
+use std::time::Instant;
 
 #[test]
 fn export_requires_an_extension_matching_the_selected_format() {
@@ -55,7 +59,7 @@ fn webp_requires_its_extension_case_insensitively() {
 
 #[test]
 fn tiff_accepts_both_extensions_case_insensitively() {
-    for bit_depth in [TiffBitDepth::Eight, TiffBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         let format = ExportFormat::Tiff(TiffOptions {
             bit_depth,
             ..Default::default()
@@ -95,14 +99,14 @@ fn cancellation_during_encoding_preserves_destination() {
     let directory = tempfile::tempdir().unwrap();
     for format in [
         ExportFormat::Png(PngOptions {
-            bit_depth: PngBitDepth::Eight,
+            bit_depth: BitDepth::Eight,
             ..Default::default()
         }),
         ExportFormat::Png(PngOptions::default()),
         ExportFormat::Jpeg(JpegOptions::default()),
         ExportFormat::WebP(WebPOptions::default()),
         ExportFormat::Tiff(TiffOptions {
-            bit_depth: TiffBitDepth::Eight,
+            bit_depth: BitDepth::Eight,
             ..Default::default()
         }),
         ExportFormat::Tiff(TiffOptions::default()),
@@ -113,13 +117,13 @@ fn cancellation_during_encoding_preserves_destination() {
         std::fs::write(&path, b"original").unwrap();
         let cancel = AtomicBool::new(false);
         let result = publish_export(&path, &cancel, |file| {
-            let output = CancelWriter {
-                output: CancelAfterWrite {
+            let output = CancelWriter::new(
+                CancelAfterWrite {
                     file,
                     cancel: &cancel,
                 },
-                cancel: &cancel,
-            };
+                &cancel,
+            );
             let bands = [Ok(vec![[half::f16::ONE; 4]; 17 * 9])];
             match format {
                 ExportFormat::Png(options) => {
@@ -136,7 +140,13 @@ fn cancellation_during_encoding_preserves_destination() {
                 }
             }
         });
-        assert!(result.is_err());
+        // The writer's Cancelled survives each encoder's own error type.
+        let error = result.unwrap_err();
+        assert!(
+            filter_io::is_cancelled(&error),
+            "{format:?}: {:?}",
+            error.chain().map(|e| format!("{e:?}")).collect::<Vec<_>>()
+        );
         assert!(cancel.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
     }
@@ -147,7 +157,7 @@ fn cancellation_during_encoding_preserves_destination() {
 fn tiff_stream_failures_and_conversion_cancellation_preserve_destination() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("edited.tiff");
-    for bit_depth in [TiffBitDepth::Eight, TiffBitDepth::Sixteen] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
         for failure in 0..4 {
             std::fs::write(&path, b"original").unwrap();
             let cancel = AtomicBool::new(false);
@@ -265,11 +275,12 @@ fn failed_or_cancelled_export_preserves_destination_and_cleans_temp_file() {
     assert!(result.is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"original");
     let result = publish_export(&path, &cancel, |file| {
-        filter_io::write_srgb16_png_with_exif(
+        filter_io::write_srgb_png(
             file,
             1,
             1,
             Some(&[0; 7]),
+            filter_io::PngOptions::default(),
             [Ok(vec![[half::f16::ONE; 4]])],
         )
     });
@@ -304,14 +315,14 @@ fn resize_failures_and_cancellation_preserve_destinations_in_every_format() {
     for format in [
         ExportFormat::Png(PngOptions::default()),
         ExportFormat::Png(PngOptions {
-            bit_depth: PngBitDepth::Eight,
+            bit_depth: BitDepth::Eight,
             ..Default::default()
         }),
         ExportFormat::Jpeg(JpegOptions::default()),
         ExportFormat::WebP(WebPOptions::default()),
         ExportFormat::Tiff(TiffOptions::default()),
         ExportFormat::Tiff(TiffOptions {
-            bit_depth: TiffBitDepth::Eight,
+            bit_depth: BitDepth::Eight,
             ..Default::default()
         }),
     ] {
@@ -592,7 +603,7 @@ fn check_8bit_formats_agree(
 ) -> image::RgbaImage {
     let png = dir.join("adjusted8.png");
     let options = PngOptions {
-        bit_depth: PngBitDepth::Eight,
+        bit_depth: BitDepth::Eight,
         dither_seed: seed,
     };
     case.run(
@@ -628,7 +639,7 @@ fn check_8bit_formats_agree(
         ..*case
     };
     let options = TiffOptions {
-        bit_depth: TiffBitDepth::Eight,
+        bit_depth: BitDepth::Eight,
         dither_seed: seed,
     };
     malformed.run(
@@ -740,10 +751,10 @@ fn resized_export(
     let sixteen = matches!(
         format,
         ExportFormat::Png(PngOptions {
-            bit_depth: PngBitDepth::Sixteen,
+            bit_depth: BitDepth::Sixteen,
             ..
         }) | ExportFormat::Tiff(TiffOptions {
-            bit_depth: TiffBitDepth::Sixteen,
+            bit_depth: BitDepth::Sixteen,
             ..
         })
     );
@@ -770,7 +781,7 @@ fn check_resized_exports_match_cpu(case: &ExportCase, dir: &std::path::Path) {
     let formats = [
         ExportFormat::Png(PngOptions::default()),
         ExportFormat::Png(PngOptions {
-            bit_depth: PngBitDepth::Eight,
+            bit_depth: BitDepth::Eight,
             dither_seed: Some(42),
         }),
         ExportFormat::WebP(WebPOptions {
@@ -778,7 +789,7 @@ fn check_resized_exports_match_cpu(case: &ExportCase, dir: &std::path::Path) {
         }),
         ExportFormat::Tiff(TiffOptions::default()),
         ExportFormat::Tiff(TiffOptions {
-            bit_depth: TiffBitDepth::Eight,
+            bit_depth: BitDepth::Eight,
             dither_seed: Some(42),
         }),
         ExportFormat::Jpeg(JPEG),
@@ -1020,7 +1031,7 @@ fn check_large_webp_matches_png8(
 fn check_large_tiff_matches_png(
     case: &ExportCase,
     tiff: &std::path::Path,
-    bit_depth: TiffBitDepth,
+    bit_depth: BitDepth,
     reference: &std::path::Path,
 ) {
     let (w, h) = (case.source.width(), case.source.height());
@@ -1050,14 +1061,14 @@ fn check_large_tiff_matches_png(
     for strip in 0..decoder.strip_count().unwrap() {
         match decoder.read_chunk(strip).unwrap() {
             tiff::decoder::DecodingResult::U8(samples) => {
-                assert_eq!(bit_depth, TiffBitDepth::Eight);
+                assert_eq!(bit_depth, BitDepth::Eight);
                 for row in samples.chunks_exact(row_samples) {
                     assert_eq!(row, reader.next_row().unwrap().unwrap().data());
                     rows += 1;
                 }
             }
             tiff::decoder::DecodingResult::U16(samples) => {
-                assert_eq!(bit_depth, TiffBitDepth::Sixteen);
+                assert_eq!(bit_depth, BitDepth::Sixteen);
                 for row in samples.chunks_exact(row_samples) {
                     let expected = reader.next_row().unwrap().unwrap();
                     let expected: Vec<u16> = expected
@@ -1124,10 +1135,12 @@ fn check_large_reduction(case: &ExportCase, path: &std::path::Path) {
         })
         .collect();
     let mut encoded = Vec::new();
-    filter_io::write_srgb16_png(
+    filter_io::write_srgb_png(
         &mut encoded,
         expected.width(),
         expected.height(),
+        None,
+        filter_io::PngOptions::default(),
         [Ok(adjusted)],
     )
     .unwrap();
@@ -1185,7 +1198,7 @@ fn large_image_exports_exceed_texture_and_full_readback_limits() {
     let png8_started = Instant::now();
     let png8 = dir.join("large8.png");
     let options = PngOptions {
-        bit_depth: PngBitDepth::Eight,
+        bit_depth: BitDepth::Eight,
         ..Default::default()
     };
     case.run(&png8, ExportFormat::Png(options), 1024, ExportResize::Full);
@@ -1203,10 +1216,7 @@ fn large_image_exports_exceed_texture_and_full_readback_limits() {
     check_large_webp_matches_png8(&case, &webp, &png8);
     report("lossless WebP pixels", &case, webp_started);
 
-    for (bit_depth, reference) in [
-        (TiffBitDepth::Eight, &png8),
-        (TiffBitDepth::Sixteen, &png16),
-    ] {
+    for (bit_depth, reference) in [(BitDepth::Eight, &png8), (BitDepth::Sixteen, &png16)] {
         let tiff_started = Instant::now();
         let tiff = dir.join("large.tiff");
         std::fs::write(&tiff, b"old destination").unwrap();
