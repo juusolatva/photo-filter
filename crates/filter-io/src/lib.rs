@@ -4,6 +4,7 @@ use filter_core::ImageBuffer;
 use half::f16;
 use image::{ImageDecoder, ImageReader, metadata::Orientation};
 use moxcms::{ColorProfile, DataColorSpace, Layout, ToneReprCurve, TransformOptions};
+use rayon::prelude::*;
 use std::path::Path;
 
 mod export;
@@ -126,31 +127,47 @@ fn convert_to_working(rgba: &[f32], source: &ColorProfile) -> Result<Vec<[f16; 4
             ..Default::default()
         },
     )?;
-    // Transform in bounded chunks rather than allocating a second full f32 image.
-    let mut pixels = Vec::with_capacity(rgba.len() / 4);
-    for chunk in rgba.chunks(4096 * 4) {
-        let mut output = vec![0.0; chunk.len()];
-        if input_layout == Layout::Gray {
-            // Decoded gray samples are replicated into RGB; CMS must still see one channel.
-            let gray: Vec<f32> = chunk.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
-            transform.transform(&gray, &mut output)?;
-        } else {
-            transform.transform(chunk, &mut output)?;
-        }
-        for (rgb, original) in output
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(chunk.as_chunks::<4>().0)
-        {
-            pixels.push([
-                f16::from_f32(rgb[0]),
-                f16::from_f32(rgb[1]),
-                f16::from_f32(rgb[2]),
-                f16::from_f32(original[3]),
-            ]);
-        }
-    }
+    // Transform bounded chunks in parallel, each worker reusing its own scratch
+    // buffers, rather than allocating a second full f32 image. Every chunk is
+    // independent, so the result does not depend on the thread count.
+    const CHUNK: usize = 4096;
+    let count = rgba.len() / 4;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(count)
+        .context("Could not allocate the working image")?;
+    pixels.resize(count, [f16::ZERO; 4]);
+    pixels
+        .par_chunks_mut(CHUNK)
+        .zip(rgba.par_chunks(CHUNK * 4))
+        .try_for_each_init(
+            || (Vec::new(), Vec::new()),
+            |(output, gray): &mut (Vec<f32>, Vec<f32>), (pixels, chunk)| -> Result<()> {
+                output.clear();
+                output.resize(chunk.len(), 0.0);
+                if input_layout == Layout::Gray {
+                    // Decoded gray samples are replicated into RGB; CMS must still see one channel.
+                    gray.clear();
+                    gray.extend(chunk.as_chunks::<4>().0.iter().map(|p| p[0]));
+                    transform.transform(gray, output)?;
+                } else {
+                    transform.transform(chunk, output)?;
+                }
+                for ((pixel, rgb), original) in pixels
+                    .iter_mut()
+                    .zip(output.as_chunks::<4>().0)
+                    .zip(chunk.as_chunks::<4>().0)
+                {
+                    *pixel = [
+                        f16::from_f32(rgb[0]),
+                        f16::from_f32(rgb[1]),
+                        f16::from_f32(rgb[2]),
+                        f16::from_f32(original[3]),
+                    ];
+                }
+                Ok(())
+            },
+        )?;
     Ok(pixels)
 }
 

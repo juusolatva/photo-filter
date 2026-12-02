@@ -1358,3 +1358,59 @@ fn png_rejects_bad_stream_lengths_and_propagates_producer_errors() {
     .unwrap_err();
     assert_eq!(error.to_string(), "cancelled");
 }
+
+#[test]
+fn parallel_band_conversion_matches_serial_and_keeps_the_check_rate() {
+    use super::{CHECK_PIXELS, GROUP_CHUNKS, convert_band, straight_srgb8_pixel};
+    // Crosses a parallel group boundary and ends in a partial chunk.
+    let count = CHECK_PIXELS * GROUP_CHUNKS + CHECK_PIXELS + 123;
+    let band: Vec<[f16; 4]> = (0..count)
+        .map(|i| {
+            let x = (i % 997) as f32 / 996.0;
+            [x, 1.0 - x, x * x, 0.75].map(f16::from_f32)
+        })
+        .collect();
+    let first = 10_000_u64;
+    let serial: Vec<[u8; 4]> = band
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| straight_srgb8_pixel(p, Some(7), first + i as u64))
+        .collect();
+    let mut checks = 0;
+    let mut parallel = Vec::new();
+    convert_band(
+        &band,
+        first,
+        &mut || {
+            checks += 1;
+            false
+        },
+        |p, index| straight_srgb8_pixel(p, Some(7), index),
+        |pixels, _| {
+            parallel.extend_from_slice(pixels);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(parallel, serial, "dithered output is identical");
+    assert_eq!(checks, count.div_ceil(CHECK_PIXELS), "one check per chunk");
+    // Cancelling inside the second group stops before converting it.
+    let mut checks = 0;
+    let mut emitted = 0;
+    let error = convert_band(
+        &band,
+        first,
+        &mut || {
+            checks += 1;
+            checks > GROUP_CHUNKS
+        },
+        |p, index| straight_srgb8_pixel(p, None, index),
+        |pixels, _| {
+            emitted += pixels.len();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(crate::is_cancelled(&error));
+    assert_eq!(emitted, CHECK_PIXELS * GROUP_CHUNKS, "only the first group");
+}

@@ -11,6 +11,7 @@ anyhow.workspace = true
 image.workspace = true
 moxcms.workspace = true
 half.workspace = true
+rayon.workspace = true
 png.workspace = true
 tiff.workspace = true
 tempfile.workspace = true

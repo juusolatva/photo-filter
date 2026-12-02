@@ -33,7 +33,12 @@ impl ImageBuffer {
     }
 
     /// Exact area reduction in linear light, weighted by alpha to avoid dark fringes.
+    /// Rows are computed in parallel; each output pixel sums in a fixed order, so
+    /// the result does not depend on the thread count. As in export resizing,
+    /// alpha is clamped to [0, 1], non-finite alpha counts as transparent, and
+    /// hidden or non-finite color never bleeds into the result.
     pub fn proxy(&self, max_edge: u32) -> Self {
+        use rayon::prelude::*;
         let max_edge = max_edge.max(1);
         let scale = (max_edge as f64 / self.width.max(self.height) as f64).min(1.0);
         if scale == 1.0 {
@@ -43,36 +48,45 @@ impl ImageBuffer {
         let h = (self.height as f64 * scale).round().max(1.0) as u32;
         let sx = self.width as f64 / w as f64;
         let sy = self.height as f64 / h as f64;
-        let mut pixels = Vec::with_capacity(w as usize * h as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let (x0, x1, y0, y1) = (
-                    x as f64 * sx,
-                    (x + 1) as f64 * sx,
-                    y as f64 * sy,
-                    (y + 1) as f64 * sy,
-                );
-                let mut sum = [0.0_f64; 4];
-                for iy in y0.floor() as u32..(y1.ceil() as u32).min(self.height) {
-                    for ix in x0.floor() as u32..(x1.ceil() as u32).min(self.width) {
-                        let weight = (x1.min((ix + 1) as f64) - x0.max(ix as f64))
-                            * (y1.min((iy + 1) as f64) - y0.max(iy as f64));
-                        let p = self.pixels[(iy * self.width + ix) as usize].map(f16::to_f32);
-                        for c in 0..3 {
-                            sum[c] += p[c] as f64 * p[3] as f64 * weight;
+        let mut pixels = vec![[f16::ZERO; 4]; w as usize * h as usize];
+        pixels
+            .par_chunks_mut(w as usize)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let (y0, y1) = (y as f64 * sy, (y + 1) as f64 * sy);
+                for (x, out) in row.iter_mut().enumerate() {
+                    let (x0, x1) = (x as f64 * sx, (x + 1) as f64 * sx);
+                    let mut sum = [0.0_f64; 4];
+                    for iy in y0.floor() as u32..(y1.ceil() as u32).min(self.height) {
+                        for ix in x0.floor() as u32..(x1.ceil() as u32).min(self.width) {
+                            let weight = (x1.min((ix + 1) as f64) - x0.max(ix as f64))
+                                * (y1.min((iy + 1) as f64) - y0.max(iy as f64));
+                            let p = self.pixels[(iy * self.width + ix) as usize].map(f16::to_f64);
+                            let alpha = if p[3].is_finite() {
+                                p[3].clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            if alpha > 0.0 {
+                                for c in 0..3 {
+                                    if p[c].is_finite() {
+                                        sum[c] += p[c] * alpha * weight;
+                                    }
+                                }
+                                sum[3] += alpha * weight;
+                            }
                         }
-                        sum[3] += p[3] as f64 * weight;
                     }
+                    let alpha = sum[3];
+                    let color = |c: usize| if alpha > 0.0 { sum[c] / alpha } else { 0.0 };
+                    *out = [
+                        f16::from_f64(color(0)),
+                        f16::from_f64(color(1)),
+                        f16::from_f64(color(2)),
+                        f16::from_f64((alpha / (sx * sy)).clamp(0.0, 1.0)),
+                    ];
                 }
-                let alpha = sum[3];
-                pixels.push([
-                    f16::from_f64(if alpha > 0.0 { sum[0] / alpha } else { 0.0 }),
-                    f16::from_f64(if alpha > 0.0 { sum[1] / alpha } else { 0.0 }),
-                    f16::from_f64(if alpha > 0.0 { sum[2] / alpha } else { 0.0 }),
-                    f16::from_f64(alpha / (sx * sy)),
-                ]);
-            }
-        }
+            });
         Self {
             width: w,
             height: h,

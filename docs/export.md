@@ -76,8 +76,10 @@ All formats stream GPU tiles into bounded row bands and publish the completed fi
 atomically. Editing, changing export controls or opening another image does not change
 the source, settings or metadata of an active export. Progress reserves a final step for
 encoding and publication. Cancellation is checked between tiles, during GPU readback,
-at most every 4096 pixels during CPU conversion, and on buffered file writes
-during encoding. WebP's encoder compresses the full frame into an internal buffer
+once per 4096 pixels during CPU conversion, and on buffered file writes during
+encoding. CPU conversion runs in parallel over groups of 256 such chunks (all checks
+for a group come first), and per-pixel dithering is seeded by pixel index, so output is
+byte-identical regardless of thread count. WebP's encoder compresses the full frame into an internal buffer
 before its first output write; cancellation during that pass waits for compression
 to finish, then prevents publication. Failed/cancelled work leaves the destination intact and removes the
 temporary file. New files use normal creation permissions; replacements preserve existing
