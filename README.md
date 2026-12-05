@@ -3,9 +3,9 @@
 [![CI](https://github.com/juusolatva/photo-filter/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juusolatva/photo-filter/actions/workflows/ci.yml)
 [![Security](https://github.com/juusolatva/photo-filter/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/juusolatva/photo-filter/actions/workflows/security.yml)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_photo-filter&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=juusolatva_photo-filter)
+[![CodeScene Average Code Health](https://codescene.io/projects/88709/status-badges/average-code-health)](https://codescene.io/projects/88709)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_photo-filter&metric=coverage)](https://sonarcloud.io/summary/new_code?id=juusolatva_photo-filter)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange?logo=rust)](Cargo.toml)
-[![License: MIT](https://img.shields.io/github/license/juusolatva/photo-filter)](LICENSE)
 
 A native Rust photo editor for Linux and Windows. It has a GPU viewport with full-resolution refinement, an edit and preset model, and a pointwise renderer (basic adjustments, tone curves, HSL mixer, color grading, channel mixer and monochrome, `.cube` LUTs and vignette) shared by preview and tiled PNG/JPEG/WebP/TIFF export. Spatial filters, grain and the custom filter stack are not implemented yet; see [the implementation plan](PLAN.md) for status.
 
