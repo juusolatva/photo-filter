@@ -21,22 +21,38 @@ where
         .expect("failed to spawn thread")
 }
 
-fn main() -> eframe::Result {
-    let mut software = false;
-    let mut path = None;
+/// Command-line options.
+struct Args {
+    software: bool,
+    path: Option<std::path::PathBuf>,
+}
+
+/// Parse the command line. Returns None after printing `--help`; exits on a
+/// second image path.
+fn parse_args() -> Option<Args> {
+    let mut args = Args {
+        software: false,
+        path: None,
+    };
     for arg in std::env::args_os().skip(1) {
         if arg == "--software-gpu" {
-            software = true;
+            args.software = true;
         } else if arg == "--help" || arg == "-h" {
             println!("Photo Filter Studio\nUsage: filter-app [--software-gpu] [IMAGE]");
-            return Ok(());
-        } else if path.is_none() {
-            path = Some(std::path::PathBuf::from(arg));
+            return None;
+        } else if args.path.is_none() {
+            args.path = Some(std::path::PathBuf::from(arg));
         } else {
             eprintln!("Expected at most one image path");
             std::process::exit(2);
         }
     }
+    Some(args)
+}
+
+/// Device setup for Vulkan, DX12 or Metal, optionally on the software adapter.
+/// Exits when the environment allows no supported backend.
+fn wgpu_setup(software: bool) -> egui_wgpu::WgpuSetupCreateNew {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends =
         wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY) & wgpu::Backends::PRIMARY;
@@ -52,13 +68,20 @@ fn main() -> eframe::Result {
                 .cloned().ok_or_else(|| "No software GPU found. Install Mesa lavapipe on Linux or enable WARP on Windows.".to_owned())
         }));
     }
+    setup
+}
+
+fn main() -> eframe::Result {
+    let Some(Args { software, path }) = parse_args() else {
+        return Ok(());
+    };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         wgpu_options: egui_wgpu::WgpuConfiguration {
-            wgpu_setup: setup.into(),
+            wgpu_setup: wgpu_setup(software).into(),
             ..Default::default()
         },
         ..Default::default()

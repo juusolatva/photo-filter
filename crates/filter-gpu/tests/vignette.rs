@@ -8,7 +8,9 @@ use filter_core::{
     histogram::Histogram,
     probe::ProbeSample,
 };
-use filter_gpu::{GpuHistogram, GpuProbe, TiledRenderer, ViewportRenderer};
+use filter_gpu::{
+    FrameDraw, GpuHistogram, GpuProbe, ProbeRequest, TiledRenderer, ViewportRenderer,
+};
 use half::f16;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,19 +40,18 @@ fn stacked(lut: &Arc<filter_core::lut::CubeLut>) -> BasicAdjustments {
 /// The vignette settings under test: the full amount x midpoint x roundness x feather
 /// matrix, plus the stacked LUT/grading case.
 fn matrix() -> Vec<(String, BasicAdjustments)> {
-    let mut cases = Vec::new();
-    for amount in [-1.0, -0.4, 0.6, 1.0] {
-        for midpoint in [0.0, 0.5, 1.0] {
-            for roundness in [-1.0, 0.0, 1.0] {
-                for feather in [0.0, 0.5, 1.0] {
-                    cases.push((
-                        format!("a={amount} m={midpoint} r={roundness} f={feather}"),
-                        vignette(amount, midpoint, roundness, feather),
-                    ));
-                }
-            }
-        }
-    }
+    let pairs = |a: &'static [f32], b: &'static [f32]| {
+        a.iter().flat_map(move |x| b.iter().map(move |y| (*x, *y)))
+    };
+    let mut cases: Vec<_> = pairs(&[-1.0, -0.4, 0.6, 1.0], &[0.0, 0.5, 1.0])
+        .flat_map(|ab| pairs(&[-1.0, 0.0, 1.0], &[0.0, 0.5, 1.0]).map(move |rf| (ab, rf)))
+        .map(|((amount, midpoint), (roundness, feather))| {
+            (
+                format!("a={amount} m={midpoint} r={roundness} f={feather}"),
+                vignette(amount, midpoint, roundness, feather),
+            )
+        })
+        .collect();
     cases.push(("stacked".into(), stacked(&Arc::new(film_lut(17, SHIFTED)))));
     cases
 }
@@ -62,7 +63,7 @@ fn frame_of(image: &ImageBuffer) -> [f32; 2] {
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn f32_shader_matches_cpu_over_the_control_matrix_on_a_non_square_frame() {
     let (device, queue) = gpu();
-    let runner = Runner::new(&device);
+    let runner = Runner::new(&device, &queue);
     let (w, h) = (37u32, 23u32);
     let frame = [w as f32, h as f32];
     let mut input = pixels(w, h);
@@ -78,16 +79,10 @@ fn f32_shader_matches_cpu_over_the_control_matrix_on_a_non_square_frame() {
         input.push(p);
         positions.push([uv[0], uv[1], frame[0], frame[1]]);
     }
-    let neutral = runner.run_at(
-        &device,
-        &queue,
-        &input,
-        &positions,
-        &BasicAdjustments::default(),
-    );
+    let neutral = runner.run_at(&input, &positions, &BasicAdjustments::default());
     for (name, settings) in matrix() {
         assert!(settings.vignette().is_some(), "{name}");
-        let actual = runner.run_at(&device, &queue, &input, &positions, &settings);
+        let actual = runner.run_at(&input, &positions, &settings);
         for ((p, q), pos) in input.iter().zip(&actual).zip(&positions) {
             compare(settings.pixel_at(*p, [pos[0], pos[1]], frame), *q, &name);
         }
@@ -108,6 +103,11 @@ fn half_float_tiles_match_cpu_and_are_identical_across_tile_sizes() {
     let frame = frame_of(&image);
     let width = image.width();
     let renderer = TiledRenderer::new(&device);
+    let tiles = Tiles {
+        renderer: &renderer,
+        device: &device,
+        queue: &queue,
+    };
     let lut = Arc::new(film_lut(17, UNIT));
     let cases: Vec<(String, BasicAdjustments)> = vec![
         ("dark".into(), vignette(-0.8, 0.2, 0.0, 0.6)),
@@ -118,7 +118,7 @@ fn half_float_tiles_match_cpu_and_are_identical_across_tile_sizes() {
     for (name, settings) in cases {
         let mut reference: Option<Vec<[f16; 4]>> = None;
         for edge in [67, 32, 17, 13, 5] {
-            let actual = render_tiles(&renderer, &device, &queue, &image, edge, &settings);
+            let actual = tiles.render(&image, edge, &settings);
             for (i, (p, q)) in image.pixels().iter().zip(&actual).enumerate() {
                 let uv = pixel_uv(i as u32 % width, i as u32 / width, frame);
                 let expected = settings.pixel_at(p.map(f16::to_f32), uv, frame);
@@ -146,19 +146,17 @@ fn inactive_vignette_is_bit_exact_with_default_on_tiles_and_f32() {
     let off = vignette(0.0, 0.9, -1.0, 0.1);
     assert!(off.vignette().is_none());
     let renderer = TiledRenderer::new(&device);
-    let tiled_off = render_tiles(&renderer, &device, &queue, &image, 13, &off);
-    let tiled_default = render_tiles(
-        &renderer,
-        &device,
-        &queue,
-        &image,
-        13,
-        &BasicAdjustments::default(),
-    );
+    let tiles = Tiles {
+        renderer: &renderer,
+        device: &device,
+        queue: &queue,
+    };
+    let tiled_off = tiles.render(&image, 13, &off);
+    let tiled_default = tiles.render(&image, 13, &BasicAdjustments::default());
     assert_eq!(tiled_off, tiled_default);
     assert_eq!(tiled_off, image.pixels());
 
-    let runner = Runner::new(&device);
+    let runner = Runner::new(&device, &queue);
     let mut input = pixels(41, 19);
     input.extend(special_pixels());
     let frame = frame_of(&image);
@@ -170,102 +168,77 @@ fn inactive_vignette_is_bit_exact_with_default_on_tiles_and_f32() {
         .collect();
     let bits =
         |v: &[[f32; 4]]| -> Vec<[u32; 4]> { v.iter().map(|p| p.map(f32::to_bits)).collect() };
-    let a = runner.run_at(&device, &queue, &input, &positions, &off);
-    let b = runner.run_at(
-        &device,
-        &queue,
-        &input,
-        &positions,
-        &BasicAdjustments::default(),
-    );
+    let a = runner.run_at(&input, &positions, &off);
+    let b = runner.run_at(&input, &positions, &BasicAdjustments::default());
     assert_eq!(bits(&a), bits(&b));
     // Position must not matter while inactive.
     let moved = vec![[0.9, 0.1, 5.0, 3.0]; input.len()];
-    let c = runner.run_at(&device, &queue, &input, &moved, &off);
+    let c = runner.run_at(&input, &moved, &off);
     assert_eq!(bits(&a), bits(&c));
 }
 
-/// Paint `frames` (each with its own placement rect) into a w x h Rgba8Unorm target.
-fn paint(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    renderer: &ViewportRenderer,
-    frames: &[filter_gpu::ViewportFrame],
-    (w, h): (u32, u32),
-) -> Vec<u8> {
-    let output = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: w,
+/// Draw the whole texture into the whole viewport.
+const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// A 10x6 proxy of a flat `source_size` source (a different aspect), filling
+/// the viewport.
+fn proxy_frame(
+    painter: &Painter,
+    settings: &BasicAdjustments,
+    source_size: (u32, u32),
+) -> filter_gpu::ViewportFrame {
+    let Painter {
+        device,
+        queue,
+        renderer,
+    } = *painter;
+    let proxy = renderer
+        .upload(device, queue, &flat(10, 6))
+        .unwrap()
+        .with_source_size(source_size.0, source_size.1);
+    renderer.frame(device, &proxy, FrameDraw::filling(settings, WHOLE))
+}
+
+/// Two full-resolution region textures of `image` laid side by side; the
+/// second one is offset and unaligned (columns 20..width).
+fn region_frames(
+    painter: &Painter,
+    image: &ImageBuffer,
+    settings: &BasicAdjustments,
+) -> [filter_gpu::ViewportFrame; 2] {
+    let Painter {
+        device,
+        queue,
+        renderer,
+    } = *painter;
+    let (w, h) = (image.width(), image.height());
+    let split = 20.0 / w as f32;
+    let parts = [
+        (0, 20, [0.0, 0.0, split, 1.0]),
+        (20, w - 20, [split, 0.0, 1.0 - split, 1.0]),
+    ];
+    parts.map(|(x, width, rect)| {
+        let tile = filter_gpu::Tile {
+            x,
+            y: 0,
+            width,
             height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let stride = (w * 4).next_multiple_of(256);
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(stride * h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    let view = output.create_view(&Default::default());
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        for frame in frames {
-            renderer.paint(&mut pass, frame);
-        }
+        };
+        let texture = renderer.upload_region(device, queue, image, tile).unwrap();
+        let draw = FrameDraw {
+            adjustments: settings,
+            uv: WHOLE,
+            rect,
+        };
+        renderer.frame(device, &texture, draw)
+    })
+}
+
+/// Every byte of `a` and `b` differs by at most one.
+fn assert_bytes_near(a: &[u8], b: &[u8], what: &str) {
+    for (i, (a, b)) in a.iter().zip(b).enumerate() {
+        assert!(a.abs_diff(*b) <= 1, "{what} byte {i}: {a} vs {b}");
     }
-    encoder.copy_texture_to_buffer(
-        output.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: Some(h),
-            },
-        },
-        output.size(),
-    );
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        tx.send(r).unwrap();
-    });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(30)),
-        })
-        .unwrap();
-    rx.recv().unwrap().unwrap();
-    let mapped = staging.slice(..).get_mapped_range().unwrap();
-    let mut out = Vec::new();
-    for row in mapped.chunks_exact(stride as usize) {
-        out.extend_from_slice(&row[..(w * 4) as usize]);
-    }
-    drop(mapped);
-    staging.unmap();
-    out
 }
 
 /// Opaque constant-colour image, so viewport sampling cannot contribute: only the
@@ -308,10 +281,14 @@ fn assert_close(
 fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
     let (device, queue) = gpu();
     let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let painter = Painter {
+        device: &device,
+        queue: &queue,
+        renderer: &renderer,
+    };
     let (w, h) = (37u32, 23u32);
     let full = flat(w, h);
     renderer.set_viewport(&queue, [0.0, 0.0, w as f32, h as f32]);
-    let whole = [0.0, 0.0, 1.0, 1.0];
     for settings in [
         vignette(-0.8, 0.2, 0.5, 0.6),
         vignette(0.8, 0.5, -0.5, 0.4),
@@ -322,74 +299,24 @@ fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
 
         // Full-resolution texture.
         let source = renderer.upload(&device, &queue, &full).unwrap();
-        let frame = renderer.frame_region_adjusted(&device, &source, &settings, whole);
-        let direct = paint(&device, &queue, &renderer, &[frame], (w, h));
+        let frame = renderer.frame(&device, &source, FrameDraw::filling(&settings, WHOLE));
+        let direct = painter.paint(&[frame], (w, h));
         assert_close(&direct, expected, (w, h), "full");
 
-        // A 10x6 proxy of the same 37x23 source (a different aspect).
-        let proxy_image = flat(10, 6);
-        let proxy = renderer
-            .upload(&device, &queue, &proxy_image)
-            .unwrap()
-            .with_source_size(w, h);
-        let frame = renderer.frame_region_adjusted(&device, &proxy, &settings, whole);
-        let proxied = paint(&device, &queue, &renderer, &[frame], (w, h));
+        let proxied = painter.paint(&[proxy_frame(&painter, &settings, (w, h))], (w, h));
         assert_close(&proxied, expected, (w, h), "proxy");
-
-        // Two full-resolution region textures laid side by side; the second one is
-        // offset and unaligned (columns 20..37).
-        let left = renderer
-            .upload_region(
-                &device,
-                &queue,
-                &full,
-                filter_gpu::Tile {
-                    x: 0,
-                    y: 0,
-                    width: 20,
-                    height: h,
-                },
-            )
-            .unwrap();
-        let right = renderer
-            .upload_region(
-                &device,
-                &queue,
-                &full,
-                filter_gpu::Tile {
-                    x: 20,
-                    y: 0,
-                    width: w - 20,
-                    height: h,
-                },
-            )
-            .unwrap();
-        let split = 20.0 / w as f32;
-        let frames = [
-            renderer.frame_region_placed(&device, &left, &settings, whole, [0.0, 0.0, split, 1.0]),
-            renderer.frame_region_placed(
-                &device,
-                &right,
-                &settings,
-                whole,
-                [split, 0.0, 1.0 - split, 1.0],
-            ),
-        ];
-        let regions = paint(&device, &queue, &renderer, &frames, (w, h));
+        let regions = painter.paint(&region_frames(&painter, &full, &settings), (w, h));
         assert_close(&regions, expected, (w, h), "regions");
-        for (i, (a, b)) in direct.iter().zip(&regions).enumerate() {
-            assert!(a.abs_diff(*b) <= 1, "full vs region byte {i}: {a} vs {b}");
-        }
-        for (i, (a, b)) in direct.iter().zip(&proxied).enumerate() {
-            assert!(a.abs_diff(*b) <= 1, "full vs proxy byte {i}: {a} vs {b}");
-        }
+        assert_bytes_near(&direct, &regions, "full vs region");
+        assert_bytes_near(&direct, &proxied, "full vs proxy");
+
         // Finishing params are shared per renderer: switch them off for the neutral draw.
         let neutral = BasicAdjustments::default();
         renderer.set_adjustments(&queue, &neutral).unwrap();
-        let plain = renderer.frame_region_adjusted(&device, &source, &neutral, whole);
+        let plain = renderer.frame(&device, &source, FrameDraw::filling(&neutral, WHOLE));
         assert_ne!(
             direct,
-            paint(&device, &queue, &renderer, &[plain], (w, h)),
+            painter.paint(&[plain], (w, h)),
             "the viewport vignette changed nothing"
         );
     }
@@ -400,6 +327,11 @@ fn viewport_proxy_and_region_frames_agree_and_match_cpu() {
 fn viewport_compare_before_side_has_no_vignette() {
     let (device, queue) = gpu();
     let renderer = ViewportRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).unwrap();
+    let painter = Painter {
+        device: &device,
+        queue: &queue,
+        renderer: &renderer,
+    };
     let (w, h) = (37u32, 23u32);
     let full = flat(w, h);
     renderer.set_viewport(&queue, [0.0, 0.0, w as f32, h as f32]);
@@ -407,36 +339,24 @@ fn viewport_compare_before_side_has_no_vignette() {
     renderer.set_adjustments(&queue, &settings).unwrap();
     let source = renderer.upload(&device, &queue, &full).unwrap();
     let whole = [0.0, 0.0, 1.0, 1.0];
-    let frame = renderer.frame_region_adjusted(&device, &source, &settings, whole);
+    let frame = renderer.frame(&device, &source, FrameDraw::filling(&settings, whole));
     let neutral = BasicAdjustments::default();
     let none = |x, y| expected_8bit(&neutral, &full, x, y);
     let edited = |x, y| expected_8bit(&settings, &full, x, y);
     // Everything before.
     renderer.set_before_until(&queue, f32::MAX);
-    let all_before = paint(
-        &device,
-        &queue,
-        &renderer,
-        std::slice::from_ref(&frame),
-        (w, h),
-    );
+    let all_before = painter.paint(std::slice::from_ref(&frame), (w, h));
     assert_close(&all_before, none, (w, h), "all before");
     // Split at x = 18: columns 0..18 are before, 18.. are edited.
     renderer.set_before_until(&queue, 18.0);
-    let split = paint(
-        &device,
-        &queue,
-        &renderer,
-        std::slice::from_ref(&frame),
-        (w, h),
-    );
+    let split = painter.paint(std::slice::from_ref(&frame), (w, h));
     let mixed = |x, y| if x < 18 { none(x, y) } else { edited(x, y) };
     assert_close(&split, mixed, (w, h), "split");
     // The vignette really darkens the right edge, so the sides differ.
     assert_ne!(none(36, 11), edited(36, 11));
     // Back to everything edited.
     renderer.set_before_until(&queue, 0.0);
-    let all_after = paint(&device, &queue, &renderer, &[frame], (w, h));
+    let all_after = painter.paint(&[frame], (w, h));
     assert_close(&all_after, edited, (w, h), "all after");
 }
 
@@ -501,7 +421,6 @@ fn histogram_with_vignette_matches_cpu_for_a_proxy_of_another_aspect() {
 fn probe_with_vignette_matches_cpu_at_several_positions() {
     let (device, queue) = gpu();
     let mut probe = GpuProbe::new(&device).unwrap();
-    let pixel = [0.2, 0.5, 1.3, 1.0];
     let mut generation = 0;
     let mut previous = Vec::new();
     for (frame, xys) in [
@@ -522,34 +441,14 @@ fn probe_with_vignette_matches_cpu_at_several_positions() {
             let mut rgbs = Vec::new();
             for xy in &xys {
                 generation += 1;
-                assert!(
-                    probe.try_submit(&device, &queue, pixel, *xy, frame, &settings, generation)
-                );
-                let deadline = Instant::now() + Duration::from_secs(30);
-                let actual = loop {
-                    device.poll(wgpu::PollType::Poll).unwrap();
-                    if let Some((_, result)) = probe.collect().pop() {
-                        break result.unwrap();
-                    }
-                    assert!(Instant::now() < deadline, "probe timed out");
-                    std::thread::sleep(Duration::from_millis(1));
+                let request = ProbeRequest {
+                    pixel: PROBE_PIXEL,
+                    xy: *xy,
+                    frame,
+                    settings: &settings,
                 };
-                let f = frame.map(|v| v as f32);
-                let uv = pixel_uv(xy[0], xy[1], f);
-                let expected = ProbeSample::reference_at(pixel, &settings, uv, f);
-                match (actual, expected) {
-                    (ProbeSample::Color { rgb: a, .. }, ProbeSample::Color { rgb: b, .. }) => {
-                        for c in 0..3 {
-                            assert!(
-                                (a[c] - b[c]).abs() < 1e-4,
-                                "{frame:?} {xy:?}: {a:?} != {b:?}"
-                            );
-                        }
-                        assert_eq!(actual.rgb8(), expected.rgb8(), "{frame:?} {xy:?}");
-                        rgbs.push(a);
-                    }
-                    (a, b) => panic!("{a:?} vs {b:?}"),
-                }
+                let actual = measure(&mut probe, (&device, &queue), request, generation);
+                rgbs.push(check_probe(actual, request));
             }
             // Different positions give different colours (the probe sees the position).
             assert!(rgbs.windows(2).any(|p| p[0] != p[1]), "{frame:?}");
@@ -557,4 +456,46 @@ fn probe_with_vignette_matches_cpu_at_several_positions() {
         }
     }
     assert!(!previous.is_empty());
+}
+
+const PROBE_PIXEL: [f32; 4] = [0.2, 0.5, 1.3, 1.0];
+
+/// Submit `request` and wait for its sample.
+fn measure(
+    probe: &mut GpuProbe,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    request: ProbeRequest<'_>,
+    generation: u64,
+) -> ProbeSample {
+    assert!(probe.try_submit(device, queue, request, generation));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        device.poll(wgpu::PollType::Poll).unwrap();
+        if let Some((_, result)) = probe.collect().pop() {
+            return result.unwrap();
+        }
+        assert!(Instant::now() < deadline, "probe timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// `actual` matches the CPU reference for `request`. Returns its color.
+fn check_probe(actual: ProbeSample, request: ProbeRequest<'_>) -> [f32; 3] {
+    let ProbeRequest {
+        pixel,
+        xy,
+        frame,
+        settings,
+    } = request;
+    let f = frame.map(|v| v as f32);
+    let uv = pixel_uv(xy[0], xy[1], f);
+    let expected = ProbeSample::reference_at(pixel, settings, uv, f);
+    let (ProbeSample::Color { rgb: a, .. }, ProbeSample::Color { rgb: b, .. }) = (actual, expected)
+    else {
+        panic!("{actual:?} vs {expected:?}");
+    };
+    let close = (0..3).all(|c| (a[c] - b[c]).abs() < 1e-4);
+    assert!(close, "{frame:?} {xy:?}: {a:?} != {b:?}");
+    assert_eq!(actual.rgb8(), expected.rgb8(), "{frame:?} {xy:?}");
+    a
 }

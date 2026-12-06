@@ -1,4 +1,4 @@
-use super::{Placement, ViewInput, ViewState};
+use super::{Canvas, Placement, ViewInput, ViewState};
 use eframe::egui::{Rect, Vec2, pos2, vec2};
 
 /// 600 × 400 point canvas offset from the window origin.
@@ -8,8 +8,14 @@ fn viewport() -> Rect {
 /// Fits at 0.5 points per source pixel: 600 × 300 points, letterboxed.
 const SOURCE: Vec2 = vec2(1200.0, 600.0);
 
+fn on(viewport: Rect, pixels_per_point: f32) -> Canvas {
+    Canvas {
+        viewport,
+        pixels_per_point,
+    }
+}
 fn place(view: &mut ViewState, ppp: f32, input: ViewInput) -> Placement {
-    view.place(viewport(), SOURCE, ppp, input).unwrap()
+    view.place(on(viewport(), ppp), SOURCE, input).unwrap()
 }
 fn assert_aligned(rect: Rect, ppp: f32) {
     for v in [rect.min.x, rect.min.y, rect.max.x, rect.max.y] {
@@ -75,7 +81,7 @@ fn native_zoom_maps_source_pixels_to_physical_pixels_through_pan_resize_and_dpi(
         // A resized canvas recomputes zoom so 100% stays one-to-one.
         let small = Rect::from_min_size(pos2(40.0, 60.0), vec2(300.0, 250.0));
         let p = view
-            .place(small, SOURCE, ppp, ViewInput::default())
+            .place(on(small, ppp), SOURCE, ViewInput::default())
             .unwrap();
         assert!((p.image.width() * ppp - SOURCE.x).abs() < 1e-2);
         assert_aligned(p.visible, ppp);
@@ -157,7 +163,7 @@ fn scroll_zoom_is_limited_to_1_and_3200_percent_but_always_reaches_fit() {
     };
     let fit = 60.0;
     for _ in 0..50 {
-        p = view.place(viewport(), tiny, 1.0, zoom_in).unwrap();
+        p = view.place(on(viewport(), 1.0), tiny, zoom_in).unwrap();
     }
     assert_eq!(view.zoom, 1.0);
     assert!((p.physical_scale - fit).abs() < 1e-3);
@@ -192,20 +198,23 @@ fn empty_or_non_finite_viewports_place_nothing_and_ignore_input() {
         scroll: 50.0,
         pointer: Some(pos2(1.0, 1.0)),
     };
-    assert!(view.place(empty, SOURCE, 1.0, input).is_none());
+    assert!(view.place(on(empty, 1.0), SOURCE, input).is_none());
     let nan = Rect::from_min_size(pos2(0.0, 0.0), vec2(f32::NAN, 400.0));
-    assert!(view.place(nan, SOURCE, 1.0, input).is_none());
+    assert!(view.place(on(nan, 1.0), SOURCE, input).is_none());
     let unbounded = Rect::from_min_size(pos2(0.0, 0.0), vec2(f32::INFINITY, f32::INFINITY));
-    assert!(view.place(unbounded, SOURCE, 1.0, input).is_none());
+    assert!(view.place(on(unbounded, 1.0), SOURCE, input).is_none());
     let canvas = viewport();
     for source in [vec2(f32::NAN, 600.0), vec2(0.0, 600.0), vec2(-1.0, -1.0)] {
         assert!(
-            view.place(canvas, source, 1.0, input).is_none(),
+            view.place(on(canvas, 1.0), source, input).is_none(),
             "{source:?}"
         );
     }
     for ppp in [0.0, f32::NAN, f32::INFINITY] {
-        assert!(view.place(canvas, SOURCE, ppp, input).is_none(), "{ppp}");
+        assert!(
+            view.place(on(canvas, ppp), SOURCE, input).is_none(),
+            "{ppp}"
+        );
     }
     assert_eq!(view, ViewState::default());
 }

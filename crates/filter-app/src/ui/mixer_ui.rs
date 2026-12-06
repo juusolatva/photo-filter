@@ -207,41 +207,32 @@ fn band_rows(ui: &mut egui::Ui, band: &mut HslBand, index: usize, tab: Tab) -> b
     });
     let mut changed = false;
     for channel in tab.channels() {
-        changed |= slider(ui, band, index, *channel, tab == Tab::All);
+        let label = (tab == Tab::All).then(|| channel.label());
+        changed |= slider(ui, channel.slot(band), track_colors(*channel, index), label);
     }
     changed
 }
+/// One band channel's slider over a `from`..`to` gradient track.
 fn slider(
     ui: &mut egui::Ui,
-    band: &mut HslBand,
-    index: usize,
-    channel: Channel,
-    label: bool,
+    value: &mut f32,
+    [from, to]: [egui::Color32; 2],
+    label: Option<&str>,
 ) -> bool {
-    let value = channel.slot(band);
     let width = (ui.available_width() - 70.0).max(60.0);
     ui.spacing_mut().slider_width = width;
     let mut slider = egui::Slider::new(value, -1.0..=1.0)
         .custom_formatter(|v, _| percent(v))
         .custom_parser(parse_percent)
         .update_while_editing(false);
-    if label {
-        slider = slider.text(channel.label());
+    if let Some(label) = label {
+        slider = slider.text(label);
     }
     let response = ui.add(slider);
-    let [from, to] = track_colors(channel, index);
-    let left = response.rect.left();
-    let strip = egui::Rect::from_min_max(
-        egui::pos2(left, response.rect.bottom() - TRACK),
-        egui::pos2(left + width, response.rect.bottom()),
-    );
+    let strip = crate::ui::slider::track_strip(&response, width, TRACK);
     paint_gradient(ui, strip, from, to);
     // Double-click returns a slider to neutral.
-    let reset = crate::ui::slider::double_clicked(ui, &response) && *value != 0.0;
-    if reset {
-        *value = 0.0;
-    }
-    response.changed() || reset
+    crate::ui::slider::changed_or_reset(ui, &response, value)
 }
 pub(crate) fn paint_gradient(
     ui: &egui::Ui,

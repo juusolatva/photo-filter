@@ -30,32 +30,32 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// Bind one consumer's curve tables, LUT texture and Finishing params.
+/// One consumer's curve tables, LUT texture and Finishing params.
+pub(crate) struct Resources<'a> {
+    pub curves: &'a wgpu::Buffer,
+    pub lut: &'a wgpu::TextureView,
+    pub finish: &'a wgpu::Buffer,
+}
+
+/// Bind one consumer's stage resources.
 pub(crate) fn bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     label: &str,
-    curves: &wgpu::Buffer,
-    lut: &wgpu::TextureView,
-    finish: &wgpu::Buffer,
+    Resources {
+        curves,
+        lut,
+        finish,
+    }: Resources<'_>,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: curves.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(lut),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: finish.as_entire_binding(),
-            },
-        ],
+        entries: &entries([
+            curves.as_entire_binding(),
+            wgpu::BindingResource::TextureView(lut),
+            finish.as_entire_binding(),
+        ]),
     })
 }
 
@@ -70,6 +70,40 @@ pub(crate) fn pipeline_layout(
         label: Some(label),
         bind_group_layouts: &[Some(pass), Some(stages)],
         immediate_size: 0,
+    })
+}
+
+/// A compute pipeline running `main` from `wgsl` (appended to the shared
+/// stages) over a pass-specific `@group(0)`, and the stage layout it uses.
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    wgsl: &str,
+    pass: &wgpu::BindGroupLayout,
+) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let shader = crate::pipeline_shader(device, wgsl);
+    let stage_layout = layout(device);
+    let pipeline_layout = pipeline_layout(device, label, pass, &stage_layout);
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (pipeline, stage_layout)
+}
+
+/// Bind group entries for bindings `0..N`, in order.
+pub(crate) fn entries<const N: usize>(
+    resources: [wgpu::BindingResource<'_>; N],
+) -> [wgpu::BindGroupEntry<'_>; N] {
+    let mut binding = 0;
+    resources.map(|resource| {
+        let entry = wgpu::BindGroupEntry { binding, resource };
+        binding += 1;
+        entry
     })
 }
 
@@ -107,9 +141,17 @@ pub(crate) fn storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 /// A 2D float texture read with `textureLoad` in compute passes.
 pub(crate) fn source_texture(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    texture_2d(binding, wgpu::ShaderStages::COMPUTE)
+}
+
+/// A 2D float texture read with `textureLoad`; no sampler filters it.
+pub(crate) fn texture_2d(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
+        visibility,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: false },
             view_dimension: wgpu::TextureViewDimension::D2,

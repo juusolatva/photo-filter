@@ -108,7 +108,8 @@ impl KnownOp {
                 roughness,
             } => {
                 [*amount, *size, *roughness].validate()?;
-                if *amount < 0.0 || *size <= 0.0 || !(0.0..=1.0).contains(roughness) {
+                let positive = *amount >= 0.0 && *size > 0.0;
+                if !positive || !(0.0..=1.0).contains(roughness) {
                     return Err(ModelError("invalid film-grain parameters".into()));
                 }
             }

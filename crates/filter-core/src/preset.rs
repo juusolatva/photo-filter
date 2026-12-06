@@ -78,25 +78,11 @@ impl EditState {
     /// All changes are validated before publication; a failed patch leaves the
     /// destination untouched. Version policy is enforced by Preset::apply_to.
     pub fn apply(&mut self, patch: &PresetPatch, sections: &Sections) -> Result<(), ModelError> {
-        if self.custom_stack.len() > MAX_STACK_NODES {
-            return Err(ModelError(format!(
-                "custom stack exceeds {MAX_STACK_NODES} nodes"
-            )));
-        }
-        if sections.custom_stack
-            && let Some(nodes) = &patch.custom_stack
-        {
-            let retained = if patch.custom_stack_mode == StackMode::Append {
-                self.custom_stack.len()
-            } else {
-                0
-            };
-            if nodes.len() > MAX_STACK_NODES - retained {
-                return Err(ModelError(format!(
-                    "custom stack exceeds {MAX_STACK_NODES} nodes"
-                )));
-            }
-        }
+        let nodes = patch
+            .custom_stack
+            .as_ref()
+            .filter(|_| sections.custom_stack);
+        self.check_stack_room(nodes.map(Vec::len), patch.custom_stack_mode)?;
         let mut next = self.clone();
         macro_rules! merge {
             ($($field:ident),*) => {$(
@@ -104,21 +90,39 @@ impl EditState {
             )*};
         }
         merge!(calibration, tone, curves, color, detail, finishing);
-        if sections.custom_stack
-            && let Some(nodes) = &patch.custom_stack
-        {
-            if patch.custom_stack_mode == StackMode::Replace {
-                next.custom_stack.clear();
-            }
-            next.custom_stack
-                .extend(nodes.iter().cloned().map(|mut node| {
-                    node.id = Uuid::new_v4();
-                    node
-                }));
+        if let Some(nodes) = nodes {
+            next.apply_stack(nodes, patch.custom_stack_mode);
         }
         next.validate()?;
         *self = next;
         Ok(())
+    }
+    /// Fails when the stack, or the stack after adding `incoming` nodes in
+    /// `mode`, would exceed [`MAX_STACK_NODES`].
+    fn check_stack_room(&self, incoming: Option<usize>, mode: StackMode) -> Result<(), ModelError> {
+        let retained = match mode {
+            StackMode::Append => self.custom_stack.len(),
+            StackMode::Replace => 0,
+        };
+        let too_many = self.custom_stack.len() > MAX_STACK_NODES
+            || incoming.is_some_and(|n| n > MAX_STACK_NODES - retained);
+        if too_many {
+            return Err(ModelError(format!(
+                "custom stack exceeds {MAX_STACK_NODES} nodes"
+            )));
+        }
+        Ok(())
+    }
+    /// Append or replace stack nodes; each copy gets a fresh id.
+    fn apply_stack(&mut self, nodes: &[FilterNode], mode: StackMode) {
+        if mode == StackMode::Replace {
+            self.custom_stack.clear();
+        }
+        self.custom_stack
+            .extend(nodes.iter().cloned().map(|mut node| {
+                node.id = Uuid::new_v4();
+                node
+            }));
     }
 }
 impl PresetPatch {

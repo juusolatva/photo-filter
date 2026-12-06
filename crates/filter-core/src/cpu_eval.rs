@@ -13,7 +13,7 @@ use crate::{
         rec2020_to_oklab_perturbed, relative_white_balance, srgb_to_linear, transform,
     },
     curve::CurveLut,
-    edit::{EditState, ModelError},
+    edit::{EditState, Finishing, ModelError},
     grading::{self, GRADE_ROWS, HSL_ROWS},
     lut::{CubeLut, any_nonfinite3},
     preset::Sections,
@@ -81,6 +81,85 @@ impl Default for BasicAdjustments {
         Self::new(&EditState::default()).expect("neutral edit")
     }
 }
+/// The `BasicParams` rows of a validated `edit`: white balance folded with
+/// the channel mixer, exposure and tone, color, HSL, grading and stage flags.
+fn basic_rows(edit: &EditState, curves_active: bool) -> BasicRows {
+    let c = &edit.calibration;
+    let t = &edit.tone;
+    let color = &edit.color.scalars;
+    let wb = relative_white_balance(c.temperature, c.tint);
+    // Identity mixer with monochrome off keeps the white-balance rows untouched.
+    let wb = grading::fold_mixer(&wb, &color.channel_mixer, color.monochrome).unwrap_or(wb);
+    let tone_active = [
+        t.brightness,
+        t.contrast,
+        t.highlights,
+        t.shadows,
+        t.whites,
+        t.blacks,
+    ]
+    .iter()
+    .any(|v| *v != 0.0);
+    let hsl_active = grading::hsl_active(&edit.color.hsl);
+    let grading_active = grading::grading_active(&edit.color.grading);
+    let color_active =
+        color.vibrance != 0.0 || color.saturation != 0.0 || hsl_active || grading_active;
+    let flag = |on: bool| if on { 1.0 } else { 0.0 };
+    let mut rows = [[0.0; 4]; BASIC_ROWS];
+    rows[..6].copy_from_slice(&[
+        [wb[0][0], wb[0][1], wb[0][2], 0.0],
+        [wb[1][0], wb[1][1], wb[1][2], 0.0],
+        [wb[2][0], wb[2][1], wb[2][2], 0.0],
+        [c.exposure.exp2(), t.brightness, t.contrast, t.highlights],
+        [t.shadows, t.whites, t.blacks, flag(curves_active)],
+        [
+            color.vibrance,
+            color.saturation,
+            flag(tone_active || color_active),
+            flag(tone_active),
+        ],
+    ]);
+    rows[HSL_START..HSL_START + HSL_ROWS].copy_from_slice(&grading::hsl_rows(&edit.color.hsl));
+    rows[GRADE_START..GRADE_START + GRADE_ROWS]
+        .copy_from_slice(&grading::grade_rows(&edit.color.grading));
+    rows[FLAGS] = [
+        flag(hsl_active),
+        flag(grading_active),
+        flag(color_active),
+        // Only read when grading is active; zero keeps neutral rows all-zero.
+        if grading_active {
+            grading::grade_pivot(color.grading_balance)
+        } else {
+            0.0
+        },
+    ];
+    rows
+}
+
+/// The LUT stage, active while a LUT is loaded at a positive strength.
+fn lut_stage(finishing: &Finishing) -> Option<LutStage> {
+    finishing
+        .lut
+        .cube()
+        .filter(|_| finishing.lut_strength > 0.0)
+        .map(|lut| LutStage {
+            lut: Arc::clone(lut),
+            strength: finishing.lut_strength,
+        })
+}
+
+/// The vignette stage, active at a nonzero amount.
+fn vignette_stage(edit: &EditState) -> Option<VignetteStage> {
+    let f = &edit.finishing;
+    (f.vignette_amount != 0.0).then_some(VignetteStage {
+        amount: f.vignette_amount,
+        midpoint: f.vignette_midpoint,
+        roundness: f.vignette_roundness,
+        feather: f.vignette_feather,
+        crop: edit.crop.0,
+    })
+}
+
 impl BasicAdjustments {
     /// Edit sections holding active effects this renderer does not implement yet
     /// (clarity, defringe, detail, grain, enabled custom-stack nodes). Parameters
@@ -123,73 +202,10 @@ impl BasicAdjustments {
                 "edit contains effects outside the basic renderer".into(),
             ));
         }
-        let c = &edit.calibration;
-        let t = &edit.tone;
-        let color = &edit.color.scalars;
-        let wb = relative_white_balance(c.temperature, c.tint);
-        // Identity mixer with monochrome off keeps the white-balance rows untouched.
-        let wb = grading::fold_mixer(&wb, &color.channel_mixer, color.monochrome).unwrap_or(wb);
-        let tone_active = [
-            t.brightness,
-            t.contrast,
-            t.highlights,
-            t.shadows,
-            t.whites,
-            t.blacks,
-        ]
-        .iter()
-        .any(|v| *v != 0.0);
-        let hsl_active = grading::hsl_active(&edit.color.hsl);
-        let grading_active = grading::grading_active(&edit.color.grading);
-        let color_active =
-            color.vibrance != 0.0 || color.saturation != 0.0 || hsl_active || grading_active;
         let curves = CurveLut::new(&edit.curves).map(Arc::new);
-        let flag = |on: bool| if on { 1.0 } else { 0.0 };
-        let mut rows = [[0.0; 4]; BASIC_ROWS];
-        rows[..6].copy_from_slice(&[
-            [wb[0][0], wb[0][1], wb[0][2], 0.0],
-            [wb[1][0], wb[1][1], wb[1][2], 0.0],
-            [wb[2][0], wb[2][1], wb[2][2], 0.0],
-            [c.exposure.exp2(), t.brightness, t.contrast, t.highlights],
-            [t.shadows, t.whites, t.blacks, flag(curves.is_some())],
-            [
-                color.vibrance,
-                color.saturation,
-                flag(tone_active || color_active),
-                flag(tone_active),
-            ],
-        ]);
-        rows[HSL_START..HSL_START + HSL_ROWS].copy_from_slice(&grading::hsl_rows(&edit.color.hsl));
-        rows[GRADE_START..GRADE_START + GRADE_ROWS]
-            .copy_from_slice(&grading::grade_rows(&edit.color.grading));
-        rows[FLAGS] = [
-            flag(hsl_active),
-            flag(grading_active),
-            flag(color_active),
-            // Only read when grading is active; zero keeps neutral rows all-zero.
-            if grading_active {
-                grading::grade_pivot(color.grading_balance)
-            } else {
-                0.0
-            },
-        ];
-        let lut = edit
-            .finishing
-            .lut
-            .cube()
-            .filter(|_| edit.finishing.lut_strength > 0.0)
-            .map(|lut| LutStage {
-                lut: Arc::clone(lut),
-                strength: edit.finishing.lut_strength,
-            });
-        let f = &edit.finishing;
-        let vignette = (f.vignette_amount != 0.0).then_some(VignetteStage {
-            amount: f.vignette_amount,
-            midpoint: f.vignette_midpoint,
-            roundness: f.vignette_roundness,
-            feather: f.vignette_feather,
-            crop: edit.crop.0,
-        });
+        let rows = basic_rows(edit, curves.is_some());
+        let lut = lut_stage(&edit.finishing);
+        let vignette = vignette_stage(edit);
         let finish = finish_rows(lut.as_ref(), vignette.as_ref());
         Ok(Self {
             rows,

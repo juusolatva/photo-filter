@@ -128,25 +128,17 @@ where
     image
         .encoder()
         .write_tag(tiff::tags::Tag::Orientation, 1_u16)?;
-    let count = u64::from(width) * u64::from(height);
-    let mut index = 0;
     let mut strip_samples = image.next_strip_sample_count();
-    for band in bands {
-        ensure!(!is_cancelled(), filter_core::Cancelled);
-        let band = band?;
-        ensure!(
-            band.len() as u64 <= count - index,
-            "Too many pixels for TIFF dimensions"
-        );
+    let mut check = BandCheck::new("TIFF", (width, height), is_cancelled);
+    check.for_each(bands, |band, first, is_cancelled| {
         convert_band(
-            &band,
-            index,
+            band,
+            first,
             is_cancelled,
             &convert,
             |pixels, is_cancelled| {
                 for pixel in pixels {
                     strip.extend_from_slice(pixel);
-                    index += 1;
                     if strip.len() as u64 == strip_samples {
                         ensure!(!is_cancelled(), filter_core::Cancelled);
                         image.write_strip(&strip)?;
@@ -156,12 +148,19 @@ where
                 }
                 Ok(())
             },
-        )?;
-    }
-    ensure!(index == count, "Not enough pixels for TIFF dimensions");
-    ensure!(!is_cancelled(), filter_core::Cancelled);
+        )
+    })?;
     image.finish()?;
     Ok(())
+}
+
+/// Big-endian 16-bit sRGB samples, as PNG stores them.
+fn srgb16_be(pixel: [f16; 4]) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    for (c, channel) in straight_srgb16_pixel(pixel).into_iter().enumerate() {
+        bytes[c * 2..c * 2 + 2].copy_from_slice(&channel.to_be_bytes());
+    }
+    bytes
 }
 
 fn straight_srgb16_pixel(pixel: [f16; 4]) -> [u16; 4] {
@@ -260,40 +259,22 @@ pub fn write_srgb8_webp_cancellable(
         "WebP RGBA buffer exceeds the 512 MiB limit"
     );
     let exif = normalized_exif(exif, crate::MAX_METADATA_BYTES)?;
-    let mut rgba = Vec::new();
-    rgba.try_reserve_exact(count as usize * 4)
-        .context("Could not allocate WebP RGBA buffer")?;
-    let mut remaining = count;
-    for band in bands {
-        ensure!(!is_cancelled(), filter_core::Cancelled);
-        let band = band?;
-        ensure!(
-            band.len() as u64 <= remaining,
-            "Too many pixels for WebP dimensions"
-        );
-        remaining -= band.len() as u64;
-        let first = rgba.len() as u64 / 4;
-        convert_band(
-            &band,
-            first,
-            &mut is_cancelled,
-            |pixel, index| straight_srgb8_pixel(pixel, options.dither_seed, index),
-            |pixels, _| {
-                rgba.extend_from_slice(pixels.as_flattened());
-                Ok(())
-            },
-        )?;
-    }
-    ensure!(remaining == 0, "Not enough pixels for WebP dimensions");
-    ensure!(!is_cancelled(), filter_core::Cancelled);
-    let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut output);
-    encoder.set_icc_profile(ColorProfile::new_srgb().encode()?)?;
-    if let Some(exif) = exif {
-        encoder.set_exif_metadata(exif)?;
-    }
-    encoder
-        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
-        .map_err(image_error)?;
+    let rgba = buffer_bands::<4, _>(
+        BandCheck::new("WebP", (width, height), &mut is_cancelled),
+        bands,
+        "Could not allocate WebP RGBA buffer",
+        |pixel, index| straight_srgb8_pixel(pixel, options.dither_seed, index),
+    )?;
+    let frame = Frame8 {
+        bytes: rgba,
+        width,
+        height,
+        color: image::ExtendedColorType::Rgba8,
+    };
+    frame.encode(
+        image::codecs::webp::WebPEncoder::new_lossless(&mut output),
+        exif,
+    )?;
     output.flush()?;
     Ok(())
 }
@@ -360,7 +341,7 @@ pub fn write_srgb8_jpeg_cancellable(
 ) -> Result<()> {
     ensure!(!is_cancelled(), filter_core::Cancelled);
     ensure!(
-        width > 0 && height > 0 && width <= 65535 && height <= 65535,
+        (1..=65535).contains(&width) && (1..=65535).contains(&height),
         "JPEG dimensions must be between 1 and 65535"
     );
     ensure!(
@@ -373,44 +354,25 @@ pub fn write_srgb8_jpeg_cancellable(
         count * 3 <= 512 * 1024 * 1024,
         "JPEG RGB buffer exceeds the 512 MiB limit"
     );
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(count as usize * 3)
-        .context("Could not allocate JPEG RGB buffer")?;
     let background = options
         .background
         .map(|c| srgb_to_linear(f32::from(c) / 255.0));
-    let mut remaining = count;
-    for band in bands {
-        ensure!(!is_cancelled(), filter_core::Cancelled);
-        let band = band?;
-        ensure!(
-            band.len() as u64 <= remaining,
-            "Too many pixels for JPEG dimensions"
-        );
-        remaining -= band.len() as u64;
-        let first = rgb.len() as u64 / 3;
-        convert_band(
-            &band,
-            first,
-            &mut is_cancelled,
-            |pixel, index| jpeg_pixel(pixel, background, options.dither_seed, index),
-            |pixels, _| {
-                rgb.extend_from_slice(pixels.as_flattened());
-                Ok(())
-            },
-        )?;
-    }
-    ensure!(remaining == 0, "Not enough pixels for JPEG dimensions");
-    ensure!(!is_cancelled(), filter_core::Cancelled);
-    let mut encoder =
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, options.quality);
-    encoder.set_icc_profile(ColorProfile::new_srgb().encode()?)?;
-    if let Some(exif) = exif {
-        encoder.set_exif_metadata(exif)?;
-    }
-    encoder
-        .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
-        .map_err(image_error)?;
+    let rgb = buffer_bands::<3, _>(
+        BandCheck::new("JPEG", (width, height), &mut is_cancelled),
+        bands,
+        "Could not allocate JPEG RGB buffer",
+        |pixel, index| jpeg_pixel(pixel, background, options.dither_seed, index),
+    )?;
+    let frame = Frame8 {
+        bytes: rgb,
+        width,
+        height,
+        color: image::ExtendedColorType::Rgb8,
+    };
+    frame.encode(
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, options.quality),
+        exif,
+    )?;
     output.flush()?;
     Ok(())
 }
@@ -509,44 +471,25 @@ pub fn write_srgb_png_cancellable(
     let mut writer = png::Encoder::with_info(output, info)
         .and_then(png::Encoder::write_header)
         .map_err(png_error)?;
-    let mut remaining = u64::from(width) * u64::from(height);
-    let mut index = 0_u64;
     {
         let mut stream = writer.stream_writer().map_err(png_error)?;
-        for band in bands {
-            ensure!(!is_cancelled(), filter_core::Cancelled);
-            let band = band?;
-            ensure!(
-                band.len() as u64 <= remaining,
-                "Too many pixels for PNG dimensions"
-            );
-            remaining -= band.len() as u64;
-            match options.bit_depth {
-                BitDepth::Eight => convert_band(
-                    &band,
-                    index,
-                    &mut is_cancelled,
-                    |pixel, index| straight_srgb8_pixel(pixel, options.dither_seed, index),
-                    |pixels, _| write_pixels(&mut stream, pixels),
-                )?,
-                BitDepth::Sixteen => convert_band(
-                    &band,
-                    index,
-                    &mut is_cancelled,
-                    |pixel, _| {
-                        let mut bytes = [0; 8];
-                        for (c, channel) in straight_srgb16_pixel(pixel).into_iter().enumerate() {
-                            bytes[c * 2..c * 2 + 2].copy_from_slice(&channel.to_be_bytes());
-                        }
-                        bytes
-                    },
-                    |pixels, _| write_pixels(&mut stream, pixels),
-                )?,
-            }
-            index += band.len() as u64;
-        }
-        ensure!(remaining == 0, "Not enough pixels for PNG dimensions");
-        ensure!(!is_cancelled(), filter_core::Cancelled);
+        let mut check = BandCheck::new("PNG", (width, height), &mut is_cancelled);
+        check.for_each(bands, |band, first, is_cancelled| match options.bit_depth {
+            BitDepth::Eight => convert_band(
+                band,
+                first,
+                is_cancelled,
+                |pixel, index| straight_srgb8_pixel(pixel, options.dither_seed, index),
+                |pixels, _| write_pixels(&mut stream, pixels),
+            ),
+            BitDepth::Sixteen => convert_band(
+                band,
+                first,
+                is_cancelled,
+                |pixel, _| srgb16_be(pixel),
+                |pixels, _| write_pixels(&mut stream, pixels),
+            ),
+        })?;
         stream.finish().map_err(png_error)?;
     }
     // Explicit finish propagates final IEND and flush errors (Drop cannot do that).
@@ -563,6 +506,89 @@ fn image_error(error: image::ImageError) -> anyhow::Error {
         other => other.into(),
     }
 }
+/// Checks that bands supply exactly the pixels of the image dimensions, and
+/// cancellation before each band and once more after the last.
+struct BandCheck<'f, F> {
+    format: &'static str,
+    count: u64,
+    is_cancelled: &'f mut F,
+}
+impl<'f, F: FnMut() -> bool> BandCheck<'f, F> {
+    /// `format` names the encoder in error messages.
+    fn new(format: &'static str, (width, height): (u32, u32), is_cancelled: &'f mut F) -> Self {
+        Self {
+            format,
+            count: u64::from(width) * u64::from(height),
+            is_cancelled,
+        }
+    }
+    /// Pass each band to `each` with the global index of its first pixel.
+    fn for_each(
+        &mut self,
+        bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
+        mut each: impl FnMut(&[[f16; 4]], u64, &mut F) -> Result<()>,
+    ) -> Result<()> {
+        let format = self.format;
+        let mut index = 0;
+        for band in bands {
+            ensure!(!(self.is_cancelled)(), filter_core::Cancelled);
+            let band = band?;
+            ensure!(
+                band.len() as u64 <= self.count - index,
+                "Too many pixels for {format} dimensions"
+            );
+            each(&band, index, self.is_cancelled)?;
+            index += band.len() as u64;
+        }
+        ensure!(
+            index == self.count,
+            "Not enough pixels for {format} dimensions"
+        );
+        ensure!(!(self.is_cancelled)(), filter_core::Cancelled);
+        Ok(())
+    }
+}
+
+/// Convert every band into one fallibly allocated buffer of `N`-byte pixels.
+fn buffer_bands<const N: usize, F: FnMut() -> bool>(
+    mut check: BandCheck<'_, F>,
+    bands: impl IntoIterator<Item = Result<Vec<[f16; 4]>>>,
+    allocation_error: &'static str,
+    convert: impl Fn([f16; 4], u64) -> [u8; N] + Sync,
+) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(check.count as usize * N)
+        .context(allocation_error)?;
+    check.for_each(bands, |band, first, is_cancelled| {
+        convert_band(band, first, is_cancelled, &convert, |pixels, _| {
+            buffer.extend_from_slice(pixels.as_flattened());
+            Ok(())
+        })
+    })?;
+    Ok(buffer)
+}
+
+/// A whole 8-bit sRGB frame, converted before encoding (JPEG and WebP).
+struct Frame8 {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    color: image::ExtendedColorType,
+}
+impl Frame8 {
+    /// Embed sRGB ICC and `exif`, then encode the frame.
+    fn encode(self, mut encoder: impl ImageEncoder, exif: Option<Vec<u8>>) -> Result<()> {
+        encoder.set_icc_profile(ColorProfile::new_srgb().encode()?)?;
+        if let Some(exif) = exif {
+            encoder.set_exif_metadata(exif)?;
+        }
+        encoder
+            .write_image(&self.bytes, self.width, self.height, self.color)
+            .map_err(image_error)
+    }
+}
+
 /// Write converted pixel bytes in order.
 fn write_pixels<const N: usize>(output: &mut impl Write, pixels: &[[u8; N]]) -> Result<()> {
     output.write_all(pixels.as_flattened())?;

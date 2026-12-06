@@ -1,6 +1,22 @@
 //! Rendered exports match CPU references in every format, size and tiling.
 use super::*;
 
+/// The tile size an export renders with, and its output size.
+#[derive(Clone, Copy)]
+struct Output {
+    tile_edge: u32,
+    resize: ExportResize,
+}
+impl Output {
+    /// Full-size output rendered in `tile_edge` tiles.
+    fn full(tile_edge: u32) -> Self {
+        Self {
+            tile_edge,
+            resize: ExportResize::Full,
+        }
+    }
+}
+
 /// One captured source, metadata and adjustment snapshot to export.
 #[derive(Clone, Copy)]
 struct ExportCase<'a> {
@@ -12,31 +28,25 @@ struct ExportCase<'a> {
 }
 impl ExportCase<'_> {
     /// Export through a fresh tile plan and check every tile reported completion.
-    fn run(
-        &self,
-        path: &std::path::Path,
-        format: ExportFormat,
-        tile_edge: u32,
-        resize: ExportResize,
-    ) {
+    fn run(&self, path: &std::path::Path, format: ExportFormat, output: Output) {
         let (w, h) = (self.source.width(), self.source.height());
-        let plan = TilePlan::new(w, h, &self.device.limits(), tile_edge).unwrap();
+        let plan = TilePlan::new(w, h, &self.device.limits(), output.tile_edge).unwrap();
         let tiles = plan.tile_count();
         let completed = AtomicU64::new(0);
-        export_image(
-            self.device,
-            self.queue,
-            self.source,
-            self.exif,
-            self.adjustments,
+        let work = ExportWork {
+            source: self.source,
+            exif: self.exif,
+            adjustments: self.adjustments,
             path,
             format,
+            resize: output.resize,
             plan,
-            &AtomicBool::new(false),
-            &completed,
-            resize,
-        )
-        .unwrap();
+        };
+        let progress = Progress {
+            cancel: &AtomicBool::new(false),
+            completed: &completed,
+        };
+        export_image(self.device, self.queue, &work, progress).unwrap();
         assert_eq!(completed.load(Ordering::Relaxed), tiles);
     }
     /// CPU reference for the adjusted source at the renderer's half-float boundary.
@@ -166,8 +176,7 @@ fn check_tiff16_matches_png16(case: &ExportCase, dir: &std::path::Path, png16: &
         case.run(
             &tiff,
             ExportFormat::Tiff(TiffOptions::default()),
-            tile_edge,
-            ExportResize::Full,
+            Output::full(tile_edge),
         );
         assert_export_metadata(&tiff, None);
         assert_eq!(
@@ -207,12 +216,7 @@ fn check_8bit_formats_agree(
         bit_depth: BitDepth::Eight,
         dither_seed: seed,
     };
-    case.run(
-        &png,
-        ExportFormat::Png(options),
-        tile_edge,
-        ExportResize::Full,
-    );
+    case.run(&png, ExportFormat::Png(options), Output::full(tile_edge));
     assert_export_metadata(&png, Some(&NORMALIZED_EXIF));
     let actual = image::open(&png).unwrap();
     assert_eq!(actual.color(), image::ColorType::Rgba8);
@@ -220,12 +224,7 @@ fn check_8bit_formats_agree(
 
     let webp = dir.join("adjusted.webp");
     let options = WebPOptions { dither_seed: seed };
-    case.run(
-        &webp,
-        ExportFormat::WebP(options),
-        tile_edge,
-        ExportResize::Full,
-    );
+    case.run(&webp, ExportFormat::WebP(options), Output::full(tile_edge));
     assert_export_metadata(&webp, Some(&NORMALIZED_EXIF));
     assert_eq!(
         image::open(&webp).unwrap().into_rgba8(),
@@ -243,12 +242,7 @@ fn check_8bit_formats_agree(
         bit_depth: BitDepth::Eight,
         dither_seed: seed,
     };
-    malformed.run(
-        &tiff,
-        ExportFormat::Tiff(options),
-        tile_edge,
-        ExportResize::Full,
-    );
+    malformed.run(&tiff, ExportFormat::Tiff(options), Output::full(tile_edge));
     assert_eq!(image::open(&tiff).unwrap().into_rgba8(), actual);
 
     for (original, actual) in case.source.pixels().iter().zip(actual.pixels()) {
@@ -268,7 +262,7 @@ fn check_8bit_formats_agree(
 fn check_jpeg_matches_cpu_encoder(case: &ExportCase, dir: &std::path::Path) {
     let (w, h) = (case.source.width(), case.source.height());
     let jpeg = dir.join("adjusted.jpg");
-    case.run(&jpeg, ExportFormat::Jpeg(JPEG), 17, ExportResize::Full);
+    case.run(&jpeg, ExportFormat::Jpeg(JPEG), Output::full(17));
     let expected_path = dir.join("cpu.jpg");
     filter_io::write_srgb8_jpeg(
         std::fs::File::create(&expected_path).unwrap(),
@@ -328,58 +322,95 @@ fn write_reference(
     image::open(&path).unwrap()
 }
 
-/// Export one resized image and compare it with the CPU-resized reference.
-/// Returns its RGBA16 pixels for seam and identity checks.
-fn resized_export(
-    case: &ExportCase,
-    dir: &std::path::Path,
-    format: ExportFormat,
-    tile_edge: u32,
-    resize: ExportResize,
-    expected: &filter_core::ImageBuffer,
-) -> image::ImageBuffer<image::Rgba<u16>, Vec<u16>> {
-    let path = dir.join(format!("resized.{}", format.extension()));
-    case.run(&path, format, tile_edge, resize);
-    let actual = image::open(&path).unwrap();
-    assert_eq!(
-        (actual.width(), actual.height()),
-        (expected.width(), expected.height())
-    );
-    let exif = (!matches!(format, ExportFormat::Tiff(_))).then_some(NORMALIZED_EXIF.as_slice());
-    assert_export_metadata(&path, exif);
-    let reference = write_reference(dir, format, expected, case.exif);
-    let context = format!("{resize:?} {format:?}");
-    let sixteen = matches!(
-        format,
+/// Whether `format` writes 16-bit samples, and the allowed sample
+/// difference from the CPU reference at that depth.
+fn resize_tolerance(format: ExportFormat) -> (bool, i32) {
+    match format {
         ExportFormat::Png(PngOptions {
             bit_depth: BitDepth::Sixteen,
             ..
-        }) | ExportFormat::Tiff(TiffOptions {
+        })
+        | ExportFormat::Tiff(TiffOptions {
             bit_depth: BitDepth::Sixteen,
             ..
-        })
-    );
-    if sixteen {
-        let tolerance = 128;
-        let (a, e) = (actual.to_rgba16(), reference.into_rgba16());
-        assert_samples_close(a.as_raw(), e.as_raw(), tolerance, &context);
-    } else {
-        let tolerance = if matches!(format, ExportFormat::Jpeg(_)) {
-            4
-        } else {
-            2
-        };
-        let (a, e) = (actual.to_rgba8(), reference.into_rgba8());
-        assert_samples_close(a.as_raw(), e.as_raw(), tolerance, &context);
+        }) => (true, 128),
+        ExportFormat::Jpeg(_) => (false, 4),
+        _ => (false, 2),
     }
-    actual.into_rgba16()
 }
 
-/// Resize happens after the captured nonlinear adjustments, across formats and
-/// tile boundaries; identity sizes bypass filtering.
-fn check_resized_exports_match_cpu(case: &ExportCase, dir: &std::path::Path) {
-    let adjusted = case.adjusted_source();
-    let formats = [
+/// Exports of `case` resized by `resize`, compared with the CPU-resized
+/// `expected` image.
+struct Resized<'a> {
+    case: &'a ExportCase<'a>,
+    dir: &'a std::path::Path,
+    resize: ExportResize,
+    expected: filter_core::ImageBuffer,
+}
+impl<'a> Resized<'a> {
+    fn new(
+        case: &'a ExportCase<'a>,
+        dir: &'a std::path::Path,
+        adjusted: &filter_core::ImageBuffer,
+        resize: ExportResize,
+    ) -> Self {
+        let (ow, oh) = resize
+            .dimensions(case.source.width(), case.source.height())
+            .unwrap();
+        let expected = adjusted.proxy(ow.max(oh));
+        assert_eq!((expected.width(), expected.height()), (ow, oh));
+        Self {
+            case,
+            dir,
+            resize,
+            expected,
+        }
+    }
+    /// Export one resized image in `tile_edge` tiles and compare it with the
+    /// CPU-resized reference. Returns its RGBA16 pixels for seam and
+    /// identity checks.
+    fn export(
+        &self,
+        format: ExportFormat,
+        tile_edge: u32,
+    ) -> image::ImageBuffer<image::Rgba<u16>, Vec<u16>> {
+        let (case, expected, resize) = (self.case, &self.expected, self.resize);
+        let path = self.dir.join(format!("resized.{}", format.extension()));
+        case.run(&path, format, Output { tile_edge, resize });
+        let actual = image::open(&path).unwrap();
+        assert_eq!(
+            (actual.width(), actual.height()),
+            (expected.width(), expected.height())
+        );
+        let exif = (!matches!(format, ExportFormat::Tiff(_))).then_some(NORMALIZED_EXIF.as_slice());
+        assert_export_metadata(&path, exif);
+        let reference = write_reference(self.dir, format, expected, case.exif);
+        let context = format!("{resize:?} {format:?}");
+        match resize_tolerance(format) {
+            (true, tolerance) => {
+                let (a, e) = (actual.to_rgba16(), reference.into_rgba16());
+                assert_samples_close(a.as_raw(), e.as_raw(), tolerance, &context);
+            }
+            (false, tolerance) => {
+                let (a, e) = (actual.to_rgba8(), reference.into_rgba8());
+                assert_samples_close(a.as_raw(), e.as_raw(), tolerance, &context);
+            }
+        }
+        actual.into_rgba16()
+    }
+    /// The same output across tile sizes: tile seams never change it.
+    fn seamless(&self, format: ExportFormat) -> image::ImageBuffer<image::Rgba<u16>, Vec<u16>> {
+        let first = self.export(format, 7);
+        for edge in [17, 31] {
+            let pixels = self.export(format, edge);
+            assert_eq!(pixels, first, "tile seams changed resized output");
+        }
+        first
+    }
+}
+
+fn resize_formats() -> [ExportFormat; 6] {
+    [
         ExportFormat::Png(PngOptions::default()),
         ExportFormat::Png(PngOptions {
             bit_depth: BitDepth::Eight,
@@ -394,7 +425,13 @@ fn check_resized_exports_match_cpu(case: &ExportCase, dir: &std::path::Path) {
             dither_seed: Some(42),
         }),
         ExportFormat::Jpeg(JPEG),
-    ];
+    ]
+}
+
+/// Resize happens after the captured nonlinear adjustments, across formats and
+/// tile boundaries; identity sizes bypass filtering.
+fn check_resized_exports_match_cpu(case: &ExportCase, dir: &std::path::Path) {
+    let adjusted = case.adjusted_source();
     let mut full_outputs = Vec::new();
     for resize in [
         ExportResize::Full,
@@ -404,33 +441,18 @@ fn check_resized_exports_match_cpu(case: &ExportCase, dir: &std::path::Path) {
         ExportResize::LongEdge(20),
         ExportResize::Percentage(1),
     ] {
-        let (ow, oh) = resize
-            .dimensions(case.source.width(), case.source.height())
-            .unwrap();
-        let expected = adjusted.proxy(ow.max(oh));
-        assert_eq!((expected.width(), expected.height()), (ow, oh));
+        let resized = Resized::new(case, dir, &adjusted, resize);
         let identity = matches!(
             resize,
             ExportResize::Percentage(100) | ExportResize::LongEdge(1000)
         );
-        for (index, format) in formats.into_iter().enumerate() {
-            let mut previous = None;
-            for edge in [7, 17, 31] {
-                let pixels = resized_export(case, dir, format, edge, resize, &expected);
-                if let Some(previous) = &previous {
-                    assert_eq!(&pixels, previous, "tile seams changed resized output");
-                }
-                if edge == 7 && resize == ExportResize::Full {
-                    full_outputs.push(pixels.clone());
-                }
-                if identity {
-                    assert_eq!(
-                        pixels, full_outputs[index],
-                        "identity size must bypass filtering"
-                    );
-                }
-                previous = Some(pixels);
+        for (index, format) in resize_formats().into_iter().enumerate() {
+            let pixels = resized.seamless(format);
+            if resize == ExportResize::Full {
+                full_outputs.push(pixels.clone());
             }
+            let bypassed = !identity || pixels == full_outputs[index];
+            assert!(bypassed, "identity size must bypass filtering");
         }
     }
 }
@@ -493,8 +515,7 @@ fn image_exports_render_the_captured_basic_adjustments() {
     case.run(
         &png16,
         ExportFormat::Png(PngOptions::default()),
-        17,
-        ExportResize::Full,
+        Output::full(17),
     );
     assert_png16_matches_cpu(&case, &png16);
     assert_eq!(exif[18], 6, "export must not mutate the source metadata");
@@ -525,7 +546,8 @@ fn film_lut(n: usize) -> std::sync::Arc<filter_core::lut::CubeLut> {
         }
     }
     std::sync::Arc::new(
-        filter_core::lut::CubeLut::new(n, "film", [0.0; 3], [1.0; 3], texels).unwrap(),
+        filter_core::lut::CubeLut::new(filter_core::lut::LutHeader::unit(n, "film"), texels)
+            .unwrap(),
     )
 }
 fn lut_snapshot(
@@ -587,8 +609,7 @@ fn image_exports_render_the_captured_lut_in_every_format_and_resize() {
     case.run(
         &png16,
         ExportFormat::Png(PngOptions::default()),
-        17,
-        ExportResize::Full,
+        Output::full(17),
     );
     assert_png16_matches_cpu(&case, &png16);
     check_tiff16_matches_png16(&case, dir, &png16);
@@ -622,8 +643,7 @@ fn export_snapshot_keeps_the_lut_captured_before_a_later_edit() {
     case.run(
         &path,
         ExportFormat::Png(PngOptions::default()),
-        13,
-        ExportResize::Full,
+        Output::full(13),
     );
     let mut reader = png_reader(&path);
     for row in image.pixels().as_chunks::<40>().0 {
@@ -647,12 +667,72 @@ fn vignette_snapshot(amount: f32) -> BasicAdjustments {
     BasicAdjustments::new(&edit).unwrap()
 }
 
+/// The 16-bit RGB of a PNG export of `image` rendered in `tile_edge` tiles,
+/// each pixel checked against the CPU vignette reference.
+fn read_vignette_png(
+    path: &std::path::Path,
+    image: &filter_core::ImageBuffer,
+    snapshot: &BasicAdjustments,
+    tile_edge: u32,
+) -> Vec<[u16; 3]> {
+    let (w, h) = (image.width(), image.height());
+    let frame = [w as f32, h as f32];
+    let mut reader = png_reader(path);
+    let mut rgb = Vec::new();
+    for y in 0..h {
+        let row = reader.next_row().unwrap().unwrap();
+        for (x, bytes) in (0..).zip(row.data().as_chunks::<8>().0) {
+            let original = image.pixels()[(y * w + x) as usize];
+            let uv = filter_core::cpu_eval::pixel_uv(x, y, frame);
+            let working = snapshot
+                .pixel_at(original.map(half::f16::to_f32), uv, frame)
+                .map(|v| half::f16::from_f32(v).to_f32());
+            let expected = encoded_srgb(working).map(|c| (c * 65535.0).round() as i32);
+            let actual: [u16; 3] =
+                std::array::from_fn(|c| u16::from_be_bytes([bytes[c * 2], bytes[c * 2 + 1]]));
+            let close = (0..3).all(|c| (i32::from(actual[c]) - expected[c]).abs() <= 128);
+            assert!(
+                close,
+                "tile {tile_edge} pixel ({x}, {y}): {actual:?} vs {expected:?}"
+            );
+            rgb.push(actual);
+        }
+    }
+    reader.finish().unwrap();
+    rgb
+}
+
+/// Corners are darker than a vignette-free render of the same pixel and the
+/// centre is untouched. The gradient brightens toward the right, so compare
+/// against the same position without the vignette instead of across columns.
+fn check_vignette_shape(rgb: &[[u16; 3]], image: &filter_core::ImageBuffer) {
+    let (w, h) = (image.width(), image.height());
+    let at = |x: u32, y: u32| rgb[(y * w + x) as usize];
+    let plain = BasicAdjustments::default();
+    let neutral = |x: u32, y: u32| {
+        encoded_srgb(plain.pixel(image.pixels()[(y * w + x) as usize].map(half::f16::to_f32)))
+            .map(|c| (c * 65535.0).round() as i32)
+    };
+    for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+        let (dark, plain) = (at(x, y), neutral(x, y));
+        assert!(
+            (0..3).all(|c| i32::from(dark[c]) < plain[c]),
+            "corner ({x}, {y}) is darker than without the vignette"
+        );
+    }
+    let (centre, centre_plain) = (at(w / 2, h / 2), neutral(w / 2, h / 2));
+    let untouched = (0..3).all(|c| (i32::from(centre[c]) - centre_plain[c]).abs() <= 128);
+    assert!(
+        untouched,
+        "centre is untouched: {centre:?} vs {centre_plain:?}"
+    );
+}
+
 #[test]
 #[ignore = "requires a software GPU"]
 fn image_exports_apply_the_vignette_relative_to_the_whole_image_across_tiles() {
     let (device, queue) = filter_gpu::testing::software_device();
-    let (w, h) = (53u32, 11u32);
-    let image = gradient_source(w, h);
+    let image = gradient_source(53, 11);
     let snapshot = vignette_snapshot(-0.8);
     assert!(snapshot.vignette().is_some());
     let directory = tempfile::tempdir().unwrap();
@@ -663,7 +743,6 @@ fn image_exports_apply_the_vignette_relative_to_the_whole_image_across_tiles() {
         exif: None,
         adjustments: &snapshot,
     };
-    let frame = [w as f32, h as f32];
     let mut exports = Vec::new();
     // Tile edges that do not divide the image: the gain must not restart per tile.
     for tile_edge in [13, 17] {
@@ -671,57 +750,10 @@ fn image_exports_apply_the_vignette_relative_to_the_whole_image_across_tiles() {
         case.run(
             &path,
             ExportFormat::Png(PngOptions::default()),
-            tile_edge,
-            ExportResize::Full,
+            Output::full(tile_edge),
         );
-        let mut reader = png_reader(&path);
-        let mut rgb = Vec::new();
-        for y in 0..h {
-            let row = reader.next_row().unwrap().unwrap();
-            for (x, bytes) in row.data().as_chunks::<8>().0.iter().enumerate() {
-                let original = image.pixels()[(y * w) as usize + x];
-                let uv = filter_core::cpu_eval::pixel_uv(x as u32, y, frame);
-                let working = snapshot
-                    .pixel_at(original.map(half::f16::to_f32), uv, frame)
-                    .map(|v| half::f16::from_f32(v).to_f32());
-                let expected = encoded_srgb(working).map(|c| (c * 65535.0).round() as i32);
-                let actual: [u16; 3] =
-                    std::array::from_fn(|c| u16::from_be_bytes([bytes[c * 2], bytes[c * 2 + 1]]));
-                for c in 0..3 {
-                    assert!(
-                        (i32::from(actual[c]) - expected[c]).abs() <= 128,
-                        "tile {tile_edge} pixel ({x}, {y}) channel {c}: {} vs {}",
-                        actual[c],
-                        expected[c]
-                    );
-                }
-                rgb.push(actual);
-            }
-        }
-        reader.finish().unwrap();
-        let at = |x: u32, y: u32| rgb[(y * w + x) as usize];
-        let centre = at(w / 2, h / 2);
-        // The gradient brightens toward the right, so compare against the same
-        // row of a vignette-free export instead of across columns.
-        let plain = BasicAdjustments::default();
-        let neutral = |x: u32, y: u32| {
-            encoded_srgb(plain.pixel(image.pixels()[(y * w + x) as usize].map(half::f16::to_f32)))
-                .map(|c| (c * 65535.0).round() as i32)
-        };
-        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
-            let (dark, plain) = (at(x, y), neutral(x, y));
-            assert!(
-                (0..3).all(|c| i32::from(dark[c]) < plain[c]),
-                "corner ({x}, {y}) is darker than without the vignette"
-            );
-        }
-        let centre_plain = neutral(w / 2, h / 2);
-        for c in 0..3 {
-            assert!(
-                (i32::from(centre[c]) - centre_plain[c]).abs() <= 128,
-                "centre is untouched"
-            );
-        }
+        let rgb = read_vignette_png(&path, &image, &snapshot, tile_edge);
+        check_vignette_shape(&rgb, &image);
         exports.push(rgb);
     }
     assert_eq!(

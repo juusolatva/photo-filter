@@ -51,6 +51,10 @@ impl HistogramState {
             .as_ref()
             .is_some_and(|(generation, _)| *generation == self.generation)
     }
+    /// The current generation is not yet submitted and no error blocks it.
+    fn wants_submit(&self) -> bool {
+        self.submitted != Some(self.generation) && self.error.is_none()
+    }
     fn retry(&mut self) {
         self.error = None;
         self.submitted = None;
@@ -100,8 +104,7 @@ impl HistogramUi {
             self.state
                 .accept(generation, result.map_err(|e| format!("{e:#}")));
         }
-        if self.state.submitted != Some(self.state.generation)
-            && self.state.error.is_none()
+        if self.state.wants_submit()
             && let (Some(source), Some(settings)) = (source, settings)
         {
             match gpu.try_submit(device, queue, source, settings, self.state.generation) {
@@ -129,7 +132,7 @@ impl HistogramUi {
         if let Some((_, histogram)) = &self.state.display {
             paint_curves(ui.painter(), plot, histogram, current);
             if current {
-                paint_summary(ui.painter(), rect, plot, histogram, text);
+                paint_summary(ui.painter(), rect, histogram, text);
             }
         }
         if !current {
@@ -223,6 +226,14 @@ fn small_font() -> egui::FontId {
 }
 
 /// Title, channel legend and plot grid; returns the plot area.
+/// The curve plot inside the reserved histogram `rect`.
+fn plot_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        rect.min + egui::vec2(0.0, 40.0),
+        egui::pos2(rect.max.x, rect.min.y + 130.0),
+    )
+}
+
 fn paint_frame(painter: &egui::Painter, rect: egui::Rect, text: egui::Color32) -> egui::Rect {
     painter.text(
         rect.min,
@@ -240,10 +251,7 @@ fn paint_frame(painter: &egui::Painter, rect: egui::Rect, text: egui::Color32) -
             COLORS[i],
         );
     }
-    let plot = egui::Rect::from_min_max(
-        rect.min + egui::vec2(0.0, 40.0),
-        egui::pos2(rect.max.x, rect.min.y + 130.0),
-    );
+    let plot = plot_rect(rect);
     painter.rect_filled(plot, 3.0, egui::Color32::from_gray(20));
     for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let x = plot.left() + t * plot.width();
@@ -289,7 +297,6 @@ fn paint_curves(painter: &egui::Painter, plot: egui::Rect, histogram: &Histogram
 fn paint_summary(
     painter: &egui::Painter,
     rect: egui::Rect,
-    plot: egui::Rect,
     histogram: &Histogram,
     text: egui::Color32,
 ) {
@@ -312,7 +319,7 @@ fn paint_summary(
     );
     if histogram.sampled == 0 {
         painter.text(
-            plot.center(),
+            plot_rect(rect).center(),
             egui::Align2::CENTER_CENTER,
             "No valid visible pixels",
             small_font(),

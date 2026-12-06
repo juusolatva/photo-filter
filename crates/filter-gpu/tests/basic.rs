@@ -2,13 +2,12 @@
 use filter_core::{
     ImageBuffer,
     cpu_eval::BasicAdjustments,
-    curve,
     edit::{Curve, EditState, GradingWheel, HslBand},
 };
-use filter_gpu::{TilePlan, TiledRenderer};
+use filter_gpu::TiledRenderer;
 use half::f16;
-use std::time::{Duration, Instant};
-use wgpu::util::DeviceExt;
+mod common;
+use common::{Runner, Tiles};
 
 fn snapshots() -> Vec<BasicAdjustments> {
     let mut edits = vec![EditState::default()];
@@ -91,8 +90,8 @@ fn hsl_edits() -> Vec<EditState> {
         let mut e = EditState::default();
         e.color.hsl[band] = HslBand {
             hue: 0.9,
-            saturation: if band % 2 == 0 { 0.6 } else { -1.0 },
-            lightness: if band % 3 == 0 { -0.7 } else { 1.0 },
+            saturation: [0.6, -1.0][band % 2],
+            lightness: [-0.7, 1.0, 1.0][band % 3],
         };
         edits.push(e);
     }
@@ -255,218 +254,51 @@ fn test_image(w: u32, h: u32) -> ImageBuffer {
     )
     .unwrap()
 }
-/// Render every tile of the plan and assemble the half-float image.
-fn render_tiles(
-    renderer: &TiledRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    image: &ImageBuffer,
-    plan: &TilePlan,
-    settings: &BasicAdjustments,
-) -> Vec<[f16; 4]> {
-    let (w, h) = (image.width() as usize, image.height() as usize);
-    let mut actual = vec![[f16::ZERO; 4]; w * h];
-    for tile in plan.tiles() {
-        let mut pending = renderer
-            .submit_adjusted(device, queue, image, tile, settings)
-            .unwrap();
-        let started = Instant::now();
-        let data = loop {
-            device.poll(wgpu::PollType::Poll).unwrap();
-            if let Some(data) = pending.try_read().unwrap() {
-                break data;
-            }
-            assert!(started.elapsed() < Duration::from_secs(30));
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        for (row, data) in data.chunks_exact(tile.width as usize).enumerate() {
-            let start = (tile.y as usize + row) * w + tile.x as usize;
-            actual[start..start + data.len()].copy_from_slice(data);
-        }
-    }
-    actual
+/// Whether `settings` enable a stage that must visibly change the test image:
+/// the HSL mixer, grading or a non-identity white balance/mixer matrix.
+fn changes_pixels(settings: &BasicAdjustments) -> bool {
+    let rows = settings.uniform_rows();
+    let neutral = BasicAdjustments::default();
+    let flags = [rows[15][0], rows[15][1]];
+    flags != [0.0; 2] || rows[..3] != neutral.uniform_rows()[..3]
 }
+
 #[test]
 #[ignore = "requires a Vulkan/DX12/Metal software adapter"]
 fn basic_stages_match_cpu_in_f32_and_across_half_float_tiles() {
-    pollster::block_on(async {
-        let (device, queue) = filter_gpu::testing::software_device();
-        let (w, h) = (67, 6);
-        let image = test_image(w, h);
-        let pixels: Vec<[f32; 4]> = image.pixels().iter().map(|p| p.map(f16::to_f32)).collect();
-        let code = format!(
-            "{}{}",
-            filter_gpu::PIPELINE_WGSL,
-            r#"
-            @group(0) @binding(0) var<storage, read> input: array<vec4<f32>>;
-            @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
-            @group(0) @binding(2) var<uniform> params: BasicParams;
-            @compute @workgroup_size(64)
-            fn main(@builtin(global_invocation_id) id:vec3<u32>) {
-                // No snapshot here has a vignette, so the position is unused.
-                if id.x < arrayLength(&input) {
-                    output[id.x]=apply_basic(input[id.x],params,vec2(0.5),vec2(1.0));
-                }
-            }
-        "#
+    let (device, queue) = filter_gpu::testing::software_device();
+    let (w, h) = (67, 6);
+    let image = test_image(w, h);
+    let pixels: Vec<[f32; 4]> = image.pixels().iter().map(|p| p.map(f16::to_f32)).collect();
+    // No snapshot here has a vignette or LUT: the runner's 1x1 frame and 1^3
+    // LUT texture are never read.
+    let runner = Runner::new(&device, &queue);
+    let renderer = TiledRenderer::new(&device);
+    let tiles = Tiles {
+        renderer: &renderer,
+        device: &device,
+        queue: &queue,
+    };
+    for (case, settings) in snapshots().iter().enumerate() {
+        let mut expected = pixels.clone();
+        settings.apply(&mut expected, w as usize);
+        let changed = expected != pixels;
+        assert!(
+            changed || !changes_pixels(settings),
+            "case {case} is a no-op"
         );
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(code.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: None,
-            layout: None,
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&pixels),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let size = (pixels.len() * 16) as u64;
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // No snapshot here has a LUT; the stage is flagged off and never reads this.
-        let lut_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let lut_view = lut_texture.create_view(&Default::default());
-        let renderer = TiledRenderer::new(&device);
-        for (case, settings) in snapshots().iter().enumerate() {
-            let mut expected = pixels.clone();
-            settings.apply(&mut expected, w as usize);
-            let flags = settings.uniform_rows()[15];
-            let rows = settings.uniform_rows();
-            let stage_active = flags[0] != 0.0
-                || flags[1] != 0.0
-                || rows[..3] != BasicAdjustments::default().uniform_rows()[..3];
-            assert!(
-                !stage_active || expected != pixels,
-                "case {case} is a no-op"
-            );
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(settings.uniform_rows()),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let tables = settings.curves().map_or_else(
-                || vec![0; curve::UNIFORM_BYTES],
-                |lut| bytemuck::cast_slice(lut.uniform_rows()).to_vec(),
-            );
-            let curves = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: &tables,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let lut_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(&settings.finish_rows()),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: input.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: output.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform.as_entire_binding(),
-                    },
-                ],
-            });
-            let stage_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &pipeline.get_bind_group_layout(1),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: curves.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: lut_params.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &bindings, &[]);
-                pass.set_bind_group(1, &stage_bindings, &[]);
-                pass.dispatch_workgroups((pixels.len() as u32).div_ceil(64), 1, 1);
-            }
-            encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
-            queue.submit([encoder.finish()]);
-            let (tx, rx) = std::sync::mpsc::channel();
-            readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                tx.send(r).unwrap();
-            });
-            device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(Duration::from_secs(30)),
-                })
-                .unwrap();
-            rx.recv().unwrap().unwrap();
-            let mapped = readback.slice(..).get_mapped_range().unwrap();
-            let actual: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        let actual = runner.run(&pixels, settings);
+        for (p, q) in expected.iter().zip(&actual) {
+            compare(*p, *q, case, 2e-5);
+        }
+        let tiled = [w, 17].map(|edge| tiles.render(&image, edge, settings));
+        for actual in &tiled {
             for (p, q) in expected.iter().zip(actual) {
-                compare(*p, *q, case, 2e-5);
-            }
-            drop(mapped);
-            readback.unmap();
-            let mut reference = None;
-            for edge in [w, 17] {
-                let plan = TilePlan::new(w, h, &device.limits(), edge).unwrap();
-                let actual = render_tiles(&renderer, &device, &queue, &image, &plan, settings);
-                for (p, q) in expected.iter().zip(&actual) {
-                    compare_stored(*p, q.map(f16::to_f32), case);
-                }
-                if let Some(reference) = &reference {
-                    assert_eq!(&actual, reference, "tile seam case {case}");
-                } else {
-                    reference = Some(actual);
-                }
+                compare_stored(*p, q.map(f16::to_f32), case);
             }
         }
-    });
+        assert_eq!(tiled[0], tiled[1], "tile seam case {case}");
+    }
 }
 /// Half-float tiles store the f32 shader result rounded to f16. GPU and CPU f32
 /// results within the shader tolerance can round to adjacent f16 values, so

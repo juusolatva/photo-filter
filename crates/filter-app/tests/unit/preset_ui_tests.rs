@@ -131,10 +131,10 @@ fn saved_full_preset_restores_the_compiled_render_settings() {
 }
 
 fn lut_edit(title: &str) -> EditState {
-    use filter_core::lut::{CubeLut, LutSlot};
+    use filter_core::lut::{CubeLut, LutHeader, LutSlot};
     let texels = vec![0x3800u16; 24];
     let mut edit = EditState::default();
-    let lut = CubeLut::new(2, title, [0.0; 3], [1.0; 3], texels).unwrap();
+    let lut = CubeLut::new(LutHeader::unit(2, title), texels).unwrap();
     edit.finishing.lut = LutSlot::Cube(std::sync::Arc::new(lut));
     edit.finishing.lut_strength = 0.5;
     edit

@@ -8,12 +8,48 @@ pub struct ImageBuffer {
     height: u32,
     pixels: Vec<[f16; 4]>,
 }
+/// Add `pixel` with `weight` to area sums, premultiplied by its alpha clamped
+/// to `[0, 1]`. Fully transparent pixels, whose hidden RGB may be anything
+/// including NaN/Inf, and non-finite channels contribute nothing, so they
+/// cannot bleed into edges. Sums are `[r * a, g * a, b * a, a]`.
+pub fn accumulate_premultiplied(sum: &mut [f64; 4], pixel: [f16; 4], weight: f64) {
+    let p = pixel.map(f16::to_f64);
+    let alpha = if p[3].is_finite() {
+        p[3].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if alpha <= 0.0 {
+        return;
+    }
+    for c in 0..3 {
+        if p[c].is_finite() {
+            sum[c] += p[c] * alpha * weight;
+        }
+    }
+    sum[3] += alpha * weight;
+}
+
+/// A straight-alpha pixel from area sums whose weights total `area`. Zero
+/// alpha gives zero RGB; alpha is clamped to `[0, 1]`.
+pub fn unpremultiply(sum: [f64; 4], area: f64) -> [f16; 4] {
+    let alpha = sum[3];
+    let color = |c: usize| f16::from_f64(if alpha > 0.0 { sum[c] / alpha } else { 0.0 });
+    [
+        color(0),
+        color(1),
+        color(2),
+        f16::from_f64((alpha / area).clamp(0.0, 1.0)),
+    ]
+}
+
 impl ImageBuffer {
     pub fn new(width: u32, height: u32, pixels: Vec<[f16; 4]>) -> Result<Self, ModelError> {
         let count = (width as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| ModelError("image dimensions overflow".into()))?;
-        if width == 0 || height == 0 || pixels.len() != count {
+        let empty = width == 0 || height == 0;
+        if empty || pixels.len() != count {
             return Err(ModelError("invalid image dimensions or pixel count".into()));
         }
         Ok(Self {
@@ -42,31 +78,10 @@ impl ImageBuffer {
             let wy = y1.min(f64::from(iy + 1)) - y0.max(f64::from(iy));
             for ix in x0.floor() as u32..(x1.ceil() as u32).min(self.width) {
                 let weight = (x1.min(f64::from(ix + 1)) - x0.max(f64::from(ix))) * wy;
-                let p = self.pixels[row + ix as usize].map(f16::to_f64);
-                let alpha = if p[3].is_finite() {
-                    p[3].clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                if alpha <= 0.0 {
-                    continue;
-                }
-                for c in 0..3 {
-                    if p[c].is_finite() {
-                        sum[c] += p[c] * alpha * weight;
-                    }
-                }
-                sum[3] += alpha * weight;
+                accumulate_premultiplied(&mut sum, self.pixels[row + ix as usize], weight);
             }
         }
-        let alpha = sum[3];
-        let color = |c: usize| if alpha > 0.0 { sum[c] / alpha } else { 0.0 };
-        [
-            f16::from_f64(color(0)),
-            f16::from_f64(color(1)),
-            f16::from_f64(color(2)),
-            f16::from_f64((alpha / area).clamp(0.0, 1.0)),
-        ]
+        unpremultiply(sum, area)
     }
     /// Exact area reduction in linear light, weighted by alpha to avoid dark fringes.
     /// Rows are computed in parallel; each output pixel sums in a fixed order, so

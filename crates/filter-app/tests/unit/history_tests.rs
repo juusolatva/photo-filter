@@ -146,10 +146,10 @@ fn undoing_past_large_edits_evicts_the_furthest_redo() {
 
 #[test]
 fn a_hundred_steps_with_one_65_cubed_lut_stay_within_budget_and_keep_the_lut_step() {
-    use filter_core::lut::{CubeLut, LutSlot};
+    use filter_core::lut::{CubeLut, LutHeader, LutSlot};
     let n = 65;
     let texels = vec![0u16; 3 * n * n * n];
-    let lut = std::sync::Arc::new(CubeLut::new(n, "big", [0.0; 3], [1.0; 3], texels).unwrap());
+    let lut = std::sync::Arc::new(CubeLut::new(LutHeader::unit(n, "big"), texels).unwrap());
     let mut edit = EditState::default();
     let mut history = History::new(&edit);
     for i in 1..=100 {
@@ -175,13 +175,13 @@ fn a_hundred_steps_with_one_65_cubed_lut_stay_within_budget_and_keep_the_lut_ste
 
 #[test]
 fn distinct_luts_count_separately_and_release_with_their_steps() {
-    use filter_core::lut::{CubeLut, LutSlot};
+    use filter_core::lut::{CubeLut, LutHeader, LutSlot};
     let n = 65;
     let mut edit = EditState::default();
     let mut history = History::new(&edit);
     let make_lut = |i: usize| {
         let texels = vec![0u16; 3 * n * n * n];
-        let lut = CubeLut::new(n, &format!("lut {i}"), [0.0; 3], [1.0; 3], texels).unwrap();
+        let lut = CubeLut::new(LutHeader::unit(n, &format!("lut {i}")), texels).unwrap();
         LutSlot::Cube(std::sync::Arc::new(lut))
     };
     for i in 1..=60 {

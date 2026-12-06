@@ -4,7 +4,7 @@ use filter_core::{
     ImageBuffer,
     cpu_eval::BasicAdjustments,
     edit::EditState,
-    lut::{CubeLut, LutSlot},
+    lut::{CubeLut, LutDomain, LutHeader, LutSlot},
 };
 use filter_gpu::{TilePlan, TiledRenderer};
 use half::f16;
@@ -44,7 +44,15 @@ pub fn film_lut(n: usize, (lo, hi): Domain) -> CubeLut {
             }
         }
     }
-    CubeLut::new(n, "film", lo, hi, texels).unwrap()
+    CubeLut::new(
+        LutHeader {
+            size: n,
+            title: "film",
+            domain: LutDomain { min: lo, max: hi },
+        },
+        texels,
+    )
+    .unwrap()
 }
 pub fn lut_edit(lut: &Arc<CubeLut>, strength: f32) -> EditState {
     let mut edit = EditState::default();
@@ -158,11 +166,13 @@ pub fn compare_stored(expected: [f32; 4], actual: [f32; 4], what: &str) {
 
 /// Compute harness running `apply_basic` over f32 pixels with the LUT bound
 /// exactly as the renderers bind it (texture of the LUT's size, 80-byte FinishParams).
-pub struct Runner {
+pub struct Runner<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
 }
-impl Runner {
-    pub fn new(device: &wgpu::Device) -> Self {
+impl<'a> Runner<'a> {
+    pub fn new(device: &'a wgpu::Device, queue: &'a wgpu::Queue) -> Self {
         let code = format!(
             "{}{}",
             filter_gpu::PIPELINE_WGSL,
@@ -193,67 +203,42 @@ impl Runner {
             compilation_options: Default::default(),
             cache: None,
         });
-        Self { pipeline }
+        Self {
+            device,
+            queue,
+            pipeline,
+        }
     }
     /// Every pixel at the centre of a 1x1 source; only valid without a vignette.
-    pub fn run(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        input: &[[f32; 4]],
-        settings: &BasicAdjustments,
-    ) -> Vec<[f32; 4]> {
+    pub fn run(&self, input: &[[f32; 4]], settings: &BasicAdjustments) -> Vec<[f32; 4]> {
         let positions = vec![[0.5, 0.5, 1.0, 1.0]; input.len()];
-        self.run_at(device, queue, input, &positions, settings)
+        self.run_at(input, &positions, settings)
     }
     /// `positions[i]` is pixel i's normalized source uv and the source size in
     /// pixels, `[u, v, width, height]`, as passed to `BasicAdjustments::pixel_at`.
     pub fn run_at(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
         input: &[[f32; 4]],
         positions: &[[f32; 4]],
         settings: &BasicAdjustments,
     ) -> Vec<[f32; 4]> {
         assert_eq!(input.len(), positions.len());
-        let buffer = |contents: &[u8], usage| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents,
-                usage,
-            })
-        };
         let size = (input.len() * 16) as u64;
-        let source = buffer(bytemuck::cast_slice(input), wgpu::BufferUsages::STORAGE);
-        let positions = buffer(bytemuck::cast_slice(positions), wgpu::BufferUsages::STORAGE);
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
+        let source = self.buffer(bytemuck::cast_slice(input), wgpu::BufferUsages::STORAGE);
+        let positions = self.buffer(bytemuck::cast_slice(positions), wgpu::BufferUsages::STORAGE);
+        let output = self.empty(
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        let readback = self.empty(
             size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let params = buffer(
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+        let params = self.buffer(
             bytemuck::cast_slice(settings.uniform_rows()),
             wgpu::BufferUsages::UNIFORM,
         );
-        let tables = settings.curves().map_or_else(
-            || vec![0; filter_core::curve::UNIFORM_BYTES],
-            |lut| bytemuck::cast_slice(lut.uniform_rows()).to_vec(),
-        );
-        let curves = buffer(&tables, wgpu::BufferUsages::UNIFORM);
-        let lut_params = buffer(
-            bytemuck::cast_slice(&settings.finish_rows()),
-            wgpu::BufferUsages::UNIFORM,
-        );
-        let lut_view = exact_lut_view(device, queue, settings);
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
             entries: &[
@@ -263,16 +248,8 @@ impl Runner {
                 entry(3, positions.as_entire_binding()),
             ],
         });
-        let stage_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.pipeline.get_bind_group_layout(1),
-            entries: &[
-                entry(0, curves.as_entire_binding()),
-                entry(1, wgpu::BindingResource::TextureView(&lut_view)),
-                entry(2, lut_params.as_entire_binding()),
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let stage_bindings = self.stage_bindings(settings);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
@@ -281,24 +258,66 @@ impl Runner {
             pass.dispatch_workgroups((input.len() as u32).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
-        queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            tx.send(r).unwrap();
-        });
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(Duration::from_secs(30)),
-            })
-            .unwrap();
-        rx.recv().unwrap().unwrap();
-        let mapped = readback.slice(..).get_mapped_range().unwrap();
-        let result = bytemuck::cast_slice::<u8, [f32; 4]>(&mapped).to_vec();
-        drop(mapped);
-        readback.unmap();
-        result
+        self.queue.submit([encoder.finish()]);
+        read_floats(self.device, &readback)
     }
+    fn buffer(&self, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage,
+            })
+    }
+    fn empty(&self, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    }
+    /// Curve tables, the exact LUT texture and the Finishing params of `settings`.
+    fn stage_bindings(&self, settings: &BasicAdjustments) -> wgpu::BindGroup {
+        let tables = settings.curves().map_or_else(
+            || vec![0; filter_core::curve::UNIFORM_BYTES],
+            |lut| bytemuck::cast_slice(lut.uniform_rows()).to_vec(),
+        );
+        let curves = self.buffer(&tables, wgpu::BufferUsages::UNIFORM);
+        let lut_params = self.buffer(
+            bytemuck::cast_slice(&settings.finish_rows()),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let lut_view = exact_lut_view(self.device, self.queue, settings);
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(1),
+            entries: &[
+                entry(0, curves.as_entire_binding()),
+                entry(1, wgpu::BindingResource::TextureView(&lut_view)),
+                entry(2, lut_params.as_entire_binding()),
+            ],
+        })
+    }
+}
+/// Wait for the submitted copy into `readback` and return its f32 pixels.
+fn read_floats(device: &wgpu::Device, readback: &wgpu::Buffer) -> Vec<[f32; 4]> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        tx.send(r).unwrap();
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(30)),
+        })
+        .unwrap();
+    rx.recv().unwrap().unwrap();
+    let mapped = readback.slice(..).get_mapped_range().unwrap();
+    let result = bytemuck::cast_slice::<u8, [f32; 4]>(&mapped).to_vec();
+    drop(mapped);
+    readback.unmap();
+    result
 }
 fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource }
@@ -361,27 +380,144 @@ pub fn read_tile(device: &wgpu::Device, pending: &mut filter_gpu::PendingTile) -
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-/// Render every tile of a plan with one `TiledRenderer` and assemble the image.
-pub fn render_tiles(
-    renderer: &TiledRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    image: &ImageBuffer,
-    edge: u32,
-    settings: &BasicAdjustments,
-) -> Vec<[f16; 4]> {
-    let (w, h) = (image.width() as usize, image.height() as usize);
-    let plan = TilePlan::new(image.width(), image.height(), &device.limits(), edge).unwrap();
-    let mut out = vec![[f16::ZERO; 4]; w * h];
-    for tile in plan.tiles() {
-        let mut pending = renderer
-            .submit_adjusted(device, queue, image, tile, settings)
-            .unwrap();
-        let data = read_tile(device, &mut pending);
-        for (row, data) in data.chunks_exact(tile.width as usize).enumerate() {
-            let start = (tile.y as usize + row) * w + tile.x as usize;
-            out[start..start + data.len()].copy_from_slice(data);
+/// Renders whole images tile by tile with one `TiledRenderer`.
+pub struct Tiles<'a> {
+    pub renderer: &'a TiledRenderer,
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+}
+impl Tiles<'_> {
+    /// Render every tile of an `edge` plan and assemble the image.
+    pub fn render(
+        &self,
+        image: &ImageBuffer,
+        edge: u32,
+        settings: &BasicAdjustments,
+    ) -> Vec<[f16; 4]> {
+        let Self {
+            renderer,
+            device,
+            queue,
+        } = *self;
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        let plan = TilePlan::new(image.width(), image.height(), &device.limits(), edge).unwrap();
+        let mut out = vec![[f16::ZERO; 4]; w * h];
+        for tile in plan.tiles() {
+            let mut pending = renderer
+                .submit_adjusted(device, queue, image, tile, settings)
+                .unwrap();
+            let data = read_tile(device, &mut pending);
+            for (row, data) in data.chunks_exact(tile.width as usize).enumerate() {
+                let start = (tile.y as usize + row) * w + tile.x as usize;
+                out[start..start + data.len()].copy_from_slice(data);
+            }
         }
+        out
     }
+}
+
+/// Paints viewport frames into an Rgba8Unorm target cleared to black and
+/// reads the target back.
+pub struct Painter<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+    pub renderer: &'a filter_gpu::ViewportRenderer,
+}
+impl Painter<'_> {
+    /// Paint `frames` (each with its own placement rect) into a w x h target;
+    /// returns tightly packed RGBA rows.
+    pub fn paint(&self, frames: &[filter_gpu::ViewportFrame], (w, h): (u32, u32)) -> Vec<u8> {
+        let output = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let stride = (w * 4).next_multiple_of(256);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.encode(&output, frames);
+        encoder.copy_texture_to_buffer(
+            output.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(h),
+                },
+            },
+            output.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        read_rows(self.device, &staging, stride, w * 4)
+    }
+    /// An encoder that clears `output` and paints `frames` into it.
+    fn encode(
+        &self,
+        output: &wgpu::Texture,
+        frames: &[filter_gpu::ViewportFrame],
+    ) -> wgpu::CommandEncoder {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let view = output.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        for frame in frames {
+            self.renderer.paint(&mut pass, frame);
+        }
+        drop(pass);
+        encoder
+    }
+}
+
+/// Wait for the submitted copy into `staging`, then return the first
+/// `row_bytes` of every `stride`-byte row.
+fn read_rows(
+    device: &wgpu::Device,
+    staging: &wgpu::Buffer,
+    stride: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        tx.send(r).unwrap();
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(Duration::from_secs(30)),
+        })
+        .unwrap();
+    rx.recv().unwrap().unwrap();
+    let mapped = staging.slice(..).get_mapped_range().unwrap();
+    let out = mapped
+        .chunks_exact(stride as usize)
+        .flat_map(|row| row[..row_bytes as usize].iter().copied())
+        .collect();
+    drop(mapped);
+    staging.unmap();
     out
 }

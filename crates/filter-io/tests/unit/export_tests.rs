@@ -6,6 +6,7 @@ use super::{
 };
 use image::ImageDecoder;
 use std::io::Cursor;
+use std::path::Path;
 
 #[path = "export_tests/jpeg_format.rs"]
 mod jpeg_format;
@@ -66,101 +67,112 @@ fn png_bytes(
     output
 }
 
+/// Write a 2 x 3 RGB8 test image with `exif` to `path` in `format`.
+fn write_source(path: &Path, format: image::ImageFormat, pixels: &[u8], exif: Vec<u8>) {
+    use image::ImageEncoder;
+    let file = std::fs::File::create(path).unwrap();
+    let rgb = image::ExtendedColorType::Rgb8;
+    match format {
+        image::ImageFormat::Png => {
+            let mut encoder = image::codecs::png::PngEncoder::new(file);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder.write_image(pixels, 2, 3, rgb).unwrap();
+        }
+        image::ImageFormat::Jpeg => {
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 100);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder.write_image(pixels, 2, 3, rgb).unwrap();
+        }
+        image::ImageFormat::WebP => {
+            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder.write_image(pixels, 2, 3, rgb).unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Export `decoded` as a PNG (with its camera metadata) and as a TIFF; both
+/// reload upright with an sRGB profile. Returns the reloaded PNG.
+fn export_and_reload(decoded: &crate::DecodedImage, directory: &Path) -> crate::DecodedImage {
+    use image::metadata::Orientation;
+    let (width, height) = (decoded.buffer.width(), decoded.buffer.height());
+    let png = directory.join("export.png");
+    write_srgb_png(
+        std::fs::File::create(&png).unwrap(),
+        width,
+        height,
+        decoded.exif_bytes.as_deref(),
+        PngOptions::default(),
+        [Ok(decoded.buffer.pixels().to_vec())],
+    )
+    .unwrap();
+    let tiff = directory.join("oriented.tiff");
+    write_srgb_tiff(
+        std::fs::File::create(&tiff).unwrap(),
+        width,
+        height,
+        TiffOptions::default(),
+        [Ok(decoded.buffer.pixels().to_vec())],
+    )
+    .unwrap();
+    let reloaded = crate::decode(&png).unwrap();
+    assert_eq!(reloaded.source_orientation, Orientation::NoTransforms);
+    assert_eq!(
+        (reloaded.buffer.width(), reloaded.buffer.height()),
+        (width, height)
+    );
+    assert!(reloaded.icc_profile.is_some());
+    let tiff_reloaded = crate::decode(&tiff).unwrap();
+    assert_eq!(tiff_reloaded.source_orientation, Orientation::NoTransforms);
+    assert!(tiff_reloaded.exif_bytes.is_none());
+    assert!(tiff_reloaded.icc_profile.is_some());
+    assert_eq!(
+        image::open(&tiff).unwrap().into_rgba16(),
+        image::open(&png).unwrap().into_rgba16()
+    );
+    reloaded
+}
+
 #[test]
 fn oriented_sources_export_and_reload_once_with_camera_metadata() {
-    use image::{ImageEncoder, metadata::Orientation};
+    use image::metadata::Orientation;
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("source");
-    let output = directory.path().join("export.png");
     let pixels: Vec<u8> = [30, 65, 100, 135, 170, 205]
         .into_iter()
         .flat_map(|gray| [gray; 3])
         .collect();
-    for little_endian in [true, false] {
-        for orientation in 1..=8 {
-            for format in [
-                image::ImageFormat::Png,
-                image::ImageFormat::Jpeg,
-                image::ImageFormat::WebP,
-            ] {
-                let exif = source_exif(little_endian, Some(orientation));
-                let file = std::fs::File::create(&input).unwrap();
-                match format {
-                    image::ImageFormat::Png => {
-                        let mut encoder = image::codecs::png::PngEncoder::new(file);
-                        encoder.set_exif_metadata(exif.clone()).unwrap();
-                        encoder
-                            .write_image(&pixels, 2, 3, image::ExtendedColorType::Rgb8)
-                            .unwrap();
-                    }
-                    image::ImageFormat::Jpeg => {
-                        let mut encoder =
-                            image::codecs::jpeg::JpegEncoder::new_with_quality(file, 100);
-                        encoder.set_exif_metadata(exif.clone()).unwrap();
-                        encoder
-                            .write_image(&pixels, 2, 3, image::ExtendedColorType::Rgb8)
-                            .unwrap();
-                    }
-                    image::ImageFormat::WebP => {
-                        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
-                        encoder.set_exif_metadata(exif.clone()).unwrap();
-                        encoder
-                            .write_image(&pixels, 2, 3, image::ExtendedColorType::Rgb8)
-                            .unwrap();
-                    }
-                    _ => unreachable!(),
-                }
-                let decoded = crate::decode(&input).unwrap();
-                assert_eq!(
-                    decoded.source_orientation,
-                    Orientation::from_exif(orientation as u8).unwrap()
-                );
-                write_srgb_png(
-                    std::fs::File::create(&output).unwrap(),
-                    decoded.buffer.width(),
-                    decoded.buffer.height(),
-                    decoded.exif_bytes.as_deref(),
-                    PngOptions::default(),
-                    [Ok(decoded.buffer.pixels().to_vec())],
-                )
-                .unwrap();
-                let reloaded = crate::decode(&output).unwrap();
-                assert_eq!(reloaded.source_orientation, Orientation::NoTransforms);
-                assert_eq!(reloaded.buffer.width(), decoded.buffer.width());
-                assert_eq!(reloaded.buffer.height(), decoded.buffer.height());
-                let mut expected = exif.clone();
-                let _ = Orientation::remove_from_exif_chunk(&mut expected);
-                assert_eq!(reloaded.exif_bytes.as_deref(), Some(expected.as_slice()));
-                assert_eq!(decoded.exif_bytes.as_deref(), Some(exif.as_slice()));
-                assert!(reloaded.icc_profile.is_some());
-                let tiff_output = directory.path().join("oriented.tiff");
-                write_srgb_tiff(
-                    std::fs::File::create(&tiff_output).unwrap(),
-                    decoded.buffer.width(),
-                    decoded.buffer.height(),
-                    TiffOptions::default(),
-                    [Ok(decoded.buffer.pixels().to_vec())],
-                )
-                .unwrap();
-                let tiff_reloaded = crate::decode(&tiff_output).unwrap();
-                assert_eq!(tiff_reloaded.source_orientation, Orientation::NoTransforms);
-                assert!(tiff_reloaded.exif_bytes.is_none());
-                assert!(tiff_reloaded.icc_profile.is_some());
-                assert_eq!(
-                    image::open(&tiff_output).unwrap().into_rgba16(),
-                    image::open(&output).unwrap().into_rgba16()
-                );
-                for (actual, expected) in
-                    reloaded.buffer.pixels().iter().zip(decoded.buffer.pixels())
-                {
-                    for (a, e) in actual.iter().zip(expected) {
-                        assert!(
-                            (a.to_f32() - e.to_f32()).abs() < 0.002,
-                            "{format:?}, orientation {orientation}: {actual:?} vs {expected:?}"
-                        );
-                    }
-                }
-            }
+    let formats = [
+        image::ImageFormat::Png,
+        image::ImageFormat::Jpeg,
+        image::ImageFormat::WebP,
+    ];
+    let cases = [true, false]
+        .into_iter()
+        .flat_map(|le| (1..=8).flat_map(move |o| formats.map(|f| (le, o, f))));
+    for (little_endian, orientation, format) in cases {
+        let exif = source_exif(little_endian, Some(orientation));
+        write_source(&input, format, &pixels, exif.clone());
+        let decoded = crate::decode(&input).unwrap();
+        assert_eq!(
+            decoded.source_orientation,
+            Orientation::from_exif(orientation as u8).unwrap()
+        );
+        assert_eq!(decoded.exif_bytes.as_deref(), Some(exif.as_slice()));
+        let reloaded = export_and_reload(&decoded, directory.path());
+        // The export keeps the camera metadata without its orientation.
+        let mut expected = exif;
+        let _ = Orientation::remove_from_exif_chunk(&mut expected);
+        assert_eq!(reloaded.exif_bytes.as_deref(), Some(expected.as_slice()));
+        let pixels = reloaded.buffer.pixels().iter().zip(decoded.buffer.pixels());
+        for (actual, expected) in pixels {
+            let close = actual
+                .iter()
+                .zip(expected)
+                .all(|(a, e)| (a.to_f32() - e.to_f32()).abs() < 0.002);
+            let what = format!("{format:?}, orientation {orientation}");
+            assert!(close, "{what}: {actual:?} vs {expected:?}");
         }
     }
 }

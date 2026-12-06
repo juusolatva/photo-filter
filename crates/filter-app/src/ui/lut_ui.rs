@@ -98,7 +98,11 @@ impl LutUi {
                     .add_enabled(can_load, egui::Button::new("Load .cube…"))
                     .clicked();
             }
-            Some(lut) => actions = self.loaded_controls(ui, finishing, &lut, can_load),
+            Some(lut) => {
+                ui.label(self.display_name(&lut));
+                ui.weak(describe(&lut));
+                actions = self.loaded_controls(ui, finishing, can_load);
+            }
         }
         if !self.status.is_empty() {
             ui.add(egui::Label::new(self.status.as_str()).wrap());
@@ -106,15 +110,13 @@ impl LutUi {
         ui.weak("Expects sRGB-encoded input and output. Log or video-range LUTs will look wrong.");
         actions
     }
+    /// Strength, Replace and Remove for a loaded LUT.
     fn loaded_controls(
         &mut self,
         ui: &mut egui::Ui,
         finishing: &mut Finishing,
-        lut: &Arc<CubeLut>,
         can_load: bool,
     ) -> Actions {
-        ui.label(self.display_name(lut));
-        ui.weak(describe(lut));
         let mut changed = strength_slider(ui, &mut finishing.lut_strength);
         let mut load = false;
         ui.horizontal(|ui| {

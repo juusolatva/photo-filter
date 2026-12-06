@@ -21,7 +21,7 @@ both viewport and tile shaders. `filter-core::cpu_eval::BasicAdjustments` compil
 an immutable validated snapshot and provides `pixel_at` (a pixel with its position),
 `pixel` (position-free edits only; debug builds assert no vignette) and rayon-backed
 `apply` for CPU probes, future LUT baking and parity tests. GPU matrices and scalar uniforms
-come from that same snapshot. `ViewportRenderer::frame_region_adjusted` and
+come from that same snapshot. `ViewportRenderer::frame` (through `FrameDraw`) and
 `TiledRenderer::submit_adjusted` take the full snapshot. The exposure-only
 `TiledRenderer::submit` enforces the same finite −5…+5 EV contract as `EditState`
 and returns an error outside that range; validate untrusted input with

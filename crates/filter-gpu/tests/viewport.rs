@@ -1,6 +1,6 @@
 //! Explicit GPU test: cargo test -p filter-gpu --test viewport -- --ignored
 use filter_core::{ImageBuffer, cpu_eval::BasicAdjustments, edit::EditState};
-use filter_gpu::ViewportRenderer;
+use filter_gpu::{FrameDraw, ViewportRenderer};
 use half::f16;
 
 #[test]
@@ -69,11 +69,10 @@ fn preview_basic_adjustments_encode_and_composite_alpha() {
                     BasicAdjustments::exposure(1.0).unwrap(),
                     BasicAdjustments::new(&mixed).unwrap(),
                 ] {
-                    let frame = renderer.frame_region_adjusted(
+                    let frame = renderer.frame(
                         &device,
                         &source,
-                        &settings,
-                        [0.0, 0.0, 1.0, 1.0],
+                        FrameDraw::filling(&settings, [0.0, 0.0, 1.0, 1.0]),
                     );
                     let mut encoder = device.create_command_encoder(&Default::default());
                     let view = output.create_view(&Default::default());
