@@ -47,25 +47,39 @@ fn parse_value(token: &str, line: usize) -> Result<f32, CubeError> {
         Err(CubeError::ValueOutOfRange { line })
     }
 }
-fn parse_numbers<const N: usize>(
-    rest: &str,
+/// One keyword or data line: its 1-based number, the keyword (or what the
+/// line is, for error messages) and the text after it.
+#[derive(Clone, Copy)]
+struct Directive<'a> {
     line: usize,
-    name: &str,
-) -> Result<[f32; N], CubeError> {
-    let bad = || CubeError::BadArguments {
-        line,
-        name: truncated(name),
-        count: N,
-    };
-    let mut tokens = rest.split_ascii_whitespace();
-    let mut out = [0.0; N];
-    for slot in &mut out {
-        *slot = parse_value(tokens.next().ok_or_else(bad)?, line)?;
+    name: &'a str,
+    rest: &'a str,
+}
+impl Directive<'_> {
+    /// Exactly `N` numbers.
+    fn numbers<const N: usize>(self) -> Result<[f32; N], CubeError> {
+        let line = self.line;
+        let bad = || CubeError::BadArguments {
+            line,
+            name: truncated(self.name),
+            count: N,
+        };
+        let mut tokens = self.rest.split_ascii_whitespace();
+        let mut out = [0.0; N];
+        for slot in &mut out {
+            *slot = parse_value(tokens.next().ok_or_else(bad)?, line)?;
+        }
+        if tokens.next().is_some() {
+            return Err(bad());
+        }
+        Ok(out)
     }
-    if tokens.next().is_some() {
-        return Err(bad());
+    fn duplicate(self) -> CubeError {
+        CubeError::DuplicateKeyword {
+            line: self.line,
+            name: self.name.to_owned(),
+        }
     }
-    Ok(out)
 }
 fn parse_title(rest: &str) -> String {
     let text = match rest.strip_prefix('"') {
@@ -115,31 +129,33 @@ impl CubeParser {
         if self.rows > 0 {
             return Err(CubeError::HeaderAfterData { line, name: upper });
         }
-        match upper.as_str() {
-            "TITLE" => self.set_title(line, rest),
-            "LUT_3D_SIZE" => self.set_size(line, rest),
-            "LUT_3D_INPUT_RANGE" => self.set_input_range(line, rest),
-            _ => self.set_domain(line, &upper, rest),
-        }
-    }
-    fn duplicate(line: usize, name: &str) -> CubeError {
-        CubeError::DuplicateKeyword {
+        let directive = Directive {
             line,
-            name: name.to_owned(),
+            name: &upper,
+            rest,
+        };
+        match upper.as_str() {
+            "TITLE" => self.set_title(directive),
+            "LUT_3D_SIZE" => self.set_size(directive),
+            "LUT_3D_INPUT_RANGE" => self.set_input_range(directive),
+            _ => self.set_domain(directive),
         }
     }
-    fn set_title(&mut self, line: usize, rest: &str) -> Result<(), CubeError> {
+    fn set_title(&mut self, directive: Directive) -> Result<(), CubeError> {
         if self.title.is_some() {
-            return Err(Self::duplicate(line, "TITLE"));
+            return Err(directive.duplicate());
         }
-        self.title = Some(parse_title(rest));
+        self.title = Some(parse_title(directive.rest));
         Ok(())
     }
-    fn set_size(&mut self, line: usize, rest: &str) -> Result<(), CubeError> {
+    fn set_size(&mut self, directive: Directive) -> Result<(), CubeError> {
         if self.size != 0 {
-            return Err(Self::duplicate(line, "LUT_3D_SIZE"));
+            return Err(directive.duplicate());
         }
-        let bad = CubeError::BadSize { line };
+        let rest = directive.rest;
+        let bad = CubeError::BadSize {
+            line: directive.line,
+        };
         if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
             return Err(bad);
         }
@@ -152,33 +168,35 @@ impl CubeParser {
         self.texels = Vec::with_capacity(3 * node_count(size));
         Ok(())
     }
-    fn set_input_range(&mut self, line: usize, rest: &str) -> Result<(), CubeError> {
+    fn set_input_range(&mut self, directive: Directive) -> Result<(), CubeError> {
+        let line = directive.line;
         if self.input_range {
-            return Err(Self::duplicate(line, "LUT_3D_INPUT_RANGE"));
+            return Err(directive.duplicate());
         }
         if self.domain_min.is_some() || self.domain_max.is_some() {
             return Err(CubeError::RangeConflict { line });
         }
-        let [lo, hi] = parse_numbers(rest, line, "LUT_3D_INPUT_RANGE")?;
+        let [lo, hi] = directive.numbers()?;
         self.input_range = true;
         self.domain_min = Some([lo; 3]);
         self.domain_max = Some([hi; 3]);
         self.domain_line = line;
         Ok(())
     }
-    fn set_domain(&mut self, line: usize, name: &str, rest: &str) -> Result<(), CubeError> {
+    fn set_domain(&mut self, directive: Directive) -> Result<(), CubeError> {
+        let line = directive.line;
         if self.input_range {
             return Err(CubeError::RangeConflict { line });
         }
-        let slot = if name == "DOMAIN_MIN" {
+        let slot = if directive.name == "DOMAIN_MIN" {
             &mut self.domain_min
         } else {
             &mut self.domain_max
         };
         if slot.is_some() {
-            return Err(Self::duplicate(line, name));
+            return Err(directive.duplicate());
         }
-        *slot = Some(parse_numbers(rest, line, name)?);
+        *slot = Some(directive.numbers()?);
         self.domain_line = line;
         Ok(())
     }
@@ -207,7 +225,12 @@ impl CubeParser {
                 line: self.last_data_line,
             });
         }
-        let rgb: [f32; 3] = parse_numbers(content, line, "data row")?;
+        let row = Directive {
+            line,
+            name: "data row",
+            rest: content,
+        };
+        let rgb: [f32; 3] = row.numbers()?;
         self.texels.extend(rgb.map(|v| f16::from_f32(v).to_bits()));
         self.rows += 1;
         self.last_data_line = line;
