@@ -11,13 +11,17 @@ mod lut;
 mod probe;
 mod readback;
 mod stages;
-pub use probe::GpuProbe;
+pub use probe::{GpuProbe, ProbeRequest};
 #[cfg(feature = "test-support")]
 pub mod testing;
+mod tile;
+mod tile_readback;
 mod tiled;
 pub use histogram::GpuHistogram;
 pub use lut::LutCache;
-pub use tiled::{PendingTile, Tile, TilePlan, TiledRenderer};
+pub use tile::{Tile, TilePlan};
+pub use tile_readback::PendingTile;
+pub use tiled::TiledRenderer;
 
 /// The device the renderers need: default limits, raised to the adapter's
 /// texture size and buffer limits so large images tile less, and no optional
@@ -46,11 +50,23 @@ fn curve_buffer(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
         mapped_at_creation: false,
     })
 }
-/// Write active curve tables before a submission that uses `adjustments`.
-fn write_curves(queue: &wgpu::Queue, buffer: &wgpu::Buffer, adjustments: &BasicAdjustments) {
-    if let Some(curves) = adjustments.curves() {
-        queue.write_buffer(buffer, 0, bytemuck::cast_slice(curves.uniform_rows()));
-    }
+/// A `ToneCurves` uniform buffer holding the curve tables of `adjustments`,
+/// or zeros while they are inactive (and therefore unread).
+fn curve_buffer_init(
+    device: &wgpu::Device,
+    label: &str,
+    adjustments: &BasicAdjustments,
+) -> wgpu::Buffer {
+    let zeros = [0_u8; curve::UNIFORM_BYTES];
+    let contents = match adjustments.curves() {
+        Some(curves) => bytemuck::cast_slice(curves.uniform_rows()),
+        None => &zeros[..],
+    };
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents,
+        usage: wgpu::BufferUsages::UNIFORM,
+    })
 }
 /// A long-lived `ToneCurves` buffer that skips re-uploading the 16 KiB tables
 /// when they are unchanged: the same snapshot (every repaint) or equal tables
@@ -89,6 +105,17 @@ impl CurveBuffer {
         *uploaded = Some(std::sync::Arc::clone(curves));
         self.uploads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+/// The shared stage resources of a long-lived consumer.
+fn stage_resources<'a>(
+    curves: &'a CurveBuffer,
+    finishing: &'a lut::FinishingGpu,
+) -> stages::Resources<'a> {
+    stages::Resources {
+        curves: &curves.buffer,
+        lut: finishing.view(),
+        finish: finishing.params(),
     }
 }
 /// Devices must bind the 16 KiB curve tables as a uniform.
@@ -151,6 +178,17 @@ struct Placement {
     extent: [f64; 2],
     frame: [f32; 2],
 }
+impl Placement {
+    /// Where `region` sits in `image`.
+    fn of_region(region: Tile, image: &ImageBuffer) -> Self {
+        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        Self {
+            origin: [f64::from(region.x) / w, f64::from(region.y) / h],
+            extent: [f64::from(region.width) / w, f64::from(region.height) / h],
+            frame: [image.width() as f32, image.height() as f32],
+        }
+    }
+}
 impl SourceTexture {
     /// Declare that this texture is a reduced copy (proxy) of a whole source of
     /// `width` x `height` pixels, so position-dependent stages use the source
@@ -167,6 +205,27 @@ impl SourceTexture {
             frame: [width as f32, height as f32],
         };
         self
+    }
+}
+/// What a viewport frame draws: an adjustment snapshot, the texture UV rect it
+/// samples (including any filtering border) and the normalized viewport rect it
+/// covers (top-left origin). Rects are `[x, y, width, height]`.
+#[derive(Clone, Copy)]
+pub struct FrameDraw<'a> {
+    pub adjustments: &'a BasicAdjustments,
+    pub uv: [f32; 4],
+    pub rect: [f32; 4],
+}
+impl<'a> FrameDraw<'a> {
+    /// The normalized rect of the whole viewport.
+    pub const WHOLE_VIEWPORT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+    /// Draw the `uv` region of the texture over the whole viewport.
+    pub fn filling(adjustments: &'a BasicAdjustments, uv: [f32; 4]) -> Self {
+        Self {
+            adjustments,
+            uv,
+            rect: Self::WHOLE_VIEWPORT,
+        }
     }
 }
 #[derive(Clone)]
@@ -233,68 +292,15 @@ impl ViewportRenderer {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport bindings"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        // Read with textureLoad only; no sampler filters it.
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                stages::texture_2d(0, wgpu::ShaderStages::FRAGMENT),
+                stages::uniform(1, wgpu::ShaderStages::FRAGMENT, None),
+                stages::uniform(2, wgpu::ShaderStages::VERTEX_FRAGMENT, None),
             ],
         });
         let stage_layout = stages::layout(device);
-        let shader = pipeline_shader(device, include_str!("viewport.wgsl"));
         let pipeline_layout =
             stages::pipeline_layout(device, "viewport layout", &layout, &stage_layout);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewport pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = viewport_pipeline(device, &pipeline_layout, format);
         // Physical bounds, then the before/after split (0: edited everywhere).
         let viewport = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("viewport physical bounds and compare split"),
@@ -306,9 +312,7 @@ impl ViewportRenderer {
             device,
             &stage_layout,
             "viewport stage bindings",
-            &curves.buffer,
-            finishing.view(),
-            finishing.params(),
+            stage_resources(&curves, &finishing),
         );
         Ok(Self {
             pipeline,
@@ -392,17 +396,7 @@ impl ViewportRenderer {
         queue: &wgpu::Queue,
         image: &ImageBuffer,
     ) -> anyhow::Result<SourceTexture> {
-        self.upload_region(
-            device,
-            queue,
-            image,
-            Tile {
-                x: 0,
-                y: 0,
-                width: image.width(),
-                height: image.height(),
-            },
-        )
+        self.upload_region(device, queue, image, Tile::whole(image))
     }
     /// Upload a bounded source region, premultiplying before bilinear sampling.
     /// Callers can include a one-pixel border for seamless adjacent tiles.
@@ -414,47 +408,18 @@ impl ViewportRenderer {
         region: Tile,
     ) -> anyhow::Result<SourceTexture> {
         anyhow::ensure!(
-            region.width > 0
-                && region.height > 0
-                && region
-                    .x
-                    .checked_add(region.width)
-                    .is_some_and(|x| x <= image.width())
-                && region
-                    .y
-                    .checked_add(region.height)
-                    .is_some_and(|y| y <= image.height()),
+            region.lies_within(image),
             "Viewport region lies outside the source image"
         );
         anyhow::ensure!(
             region.width.max(region.height) <= device.limits().max_texture_dimension_2d,
             "Viewport region exceeds granted texture limits"
         );
-        let mut data = Vec::new();
-        data.try_reserve_exact(region.width as usize * region.height as usize)?;
-        for y in region.y..region.y + region.height {
-            let start = y as usize * image.width() as usize + region.x as usize;
-            data.extend(
-                image.pixels()[start..start + region.width as usize]
-                    .iter()
-                    .map(|p| {
-                        let a = p[3].to_f32();
-                        [
-                            half::f16::from_f32(p[0].to_f32() * a),
-                            half::f16::from_f32(p[1].to_f32() * a),
-                            half::f16::from_f32(p[2].to_f32() * a),
-                            p[3],
-                        ]
-                    }),
-            );
-        }
+        let mut data = tile::region_pixels(image, region)?;
+        data.iter_mut().for_each(premultiply);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("linear Rec.2020 viewport source"),
-            size: wgpu::Extent3d {
-                width: region.width,
-                height: region.height,
-                depth_or_array_layers: 1,
-            },
+            size: region.extent(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -462,49 +427,22 @@ impl ViewportRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            texture.as_image_copy(),
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(region.width * 8),
-                rows_per_image: Some(region.height),
-            },
-            texture.size(),
-        );
-        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        tile::write_region(queue, &texture, &data);
         Ok(SourceTexture {
             view: texture.create_view(&Default::default()),
             width: region.width,
             height: region.height,
-            placement: Placement {
-                origin: [f64::from(region.x) / w, f64::from(region.y) / h],
-                extent: [f64::from(region.width) / w, f64::from(region.height) / h],
-                frame: [image.width() as f32, image.height() as f32],
-            },
+            placement: Placement::of_region(region, image),
         })
     }
-    /// Render a validated basic-adjustment snapshot over a UV region.
-    pub fn frame_region_adjusted(
+    /// A frame that draws `source` as `draw` describes; see [`FrameDraw`].
+    pub fn frame(
         &self,
         device: &wgpu::Device,
         source: &SourceTexture,
-        adjustments: &BasicAdjustments,
-        uv: [f32; 4],
+        draw: FrameDraw<'_>,
     ) -> ViewportFrame {
-        self.frame_region_placed(device, source, adjustments, uv, [0.0, 0.0, 1.0, 1.0])
-    }
-    /// Draw into a normalized subrectangle of the viewport (top-left origin).
-    /// UVs refer to the uploaded texture, including any filtering border.
-    pub fn frame_region_placed(
-        &self,
-        device: &wgpu::Device,
-        source: &SourceTexture,
-        adjustments: &BasicAdjustments,
-        uv: [f32; 4],
-        rect: [f32; 4],
-    ) -> ViewportFrame {
-        let params = self.frame_params(source.placement, adjustments, uv, rect);
+        let params = self.frame_params(source.placement, draw);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("viewport frame parameters"),
             contents: bytemuck::cast_slice(&params),
@@ -541,22 +479,16 @@ impl ViewportRenderer {
         &self,
         updates: &mut FrameUpdates,
         frame: &ViewportFrame,
-        adjustments: &BasicAdjustments,
-        uv: [f32; 4],
-        rect: [f32; 4],
+        draw: FrameDraw<'_>,
     ) {
-        updates.write(
-            &frame.uniform,
-            &self.frame_params(frame.placement, adjustments, uv, rect),
-        );
+        updates.write(&frame.uniform, &self.frame_params(frame.placement, draw));
     }
-    fn frame_params(
-        &self,
-        placement: Placement,
-        adjustments: &BasicAdjustments,
-        uv: [f32; 4],
-        rect: [f32; 4],
-    ) -> FrameRows {
+    fn frame_params(&self, placement: Placement, draw: FrameDraw<'_>) -> FrameRows {
+        let FrameDraw {
+            adjustments,
+            uv,
+            rect,
+        } = draw;
         let mut params = [[0.0; 4]; BASIC_ROWS + 5];
         params[..BASIC_ROWS].copy_from_slice(adjustments.uniform_rows());
         params[BASIC_ROWS][0] = if self.target_is_srgb { 1.0 } else { 0.0 };
@@ -572,6 +504,46 @@ impl ViewportRenderer {
         pass.set_bind_group(stages::GROUP, &self.stages, &[]);
         pass.draw(0..6, 0..1);
     }
+}
+/// Premultiply a straight-alpha pixel for bilinear sampling.
+fn premultiply(p: &mut [half::f16; 4]) {
+    let a = p[3].to_f32();
+    for c in &mut p[..3] {
+        *c = half::f16::from_f32(c.to_f32() * a);
+    }
+}
+/// The viewport render pipeline, writing `format` without blending.
+fn viewport_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let shader = pipeline_shader(device, include_str!("viewport.wgsl"));
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("viewport pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 /// Affine map from viewport UV to normalized source coordinates (scale xy, offset
 /// zw), folded in f64 from the same chain the fragment shader samples through:

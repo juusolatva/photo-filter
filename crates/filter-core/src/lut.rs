@@ -4,14 +4,16 @@
 //! The lattice stores encoded-sRGB output values as half floats, rounded to
 //! nearest even at construction, so the CPU and the GPU interpolate the same f32
 //! values. Data order is red fastest, then green, then blue.
-use crate::edit::{ModelError, Validate};
 use half::f16;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use std::{
-    fmt,
-    io::{self, Read, Write},
-    sync::Arc,
-};
+use std::fmt;
+
+mod embed;
+mod parse;
+mod slot;
+#[cfg(test)]
+use embed::{base64, base64_max, read_exact_bounded, shuffle};
+pub use parse::parse_cube;
+pub use slot::LutSlot;
 
 pub const LUT_MIN_SIZE: usize = 2;
 pub const LUT_MAX_SIZE: usize = 65;
@@ -194,12 +196,55 @@ impl PartialEq for CubeLut {
     }
 }
 
-fn domain_is_valid(min: [f32; 3], max: [f32; 3]) -> bool {
-    (0..3).all(|c| {
-        min[c].abs() <= MAX_DOMAIN_ABS
-            && max[c].abs() <= MAX_DOMAIN_ABS
-            && max[c] - min[c] >= MIN_DOMAIN_WIDTH
-    })
+/// The input range a LUT maps, per channel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LutDomain {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+impl LutDomain {
+    /// `[0, 1]` on every channel, the `.cube` default.
+    pub const UNIT: Self = Self {
+        min: [0.0; 3],
+        max: [1.0; 3],
+    };
+    /// Finite, within `MAX_DOMAIN_ABS` and at least `MIN_DOMAIN_WIDTH` wide.
+    fn is_valid(&self) -> bool {
+        (0..3).all(|c| {
+            self.min[c].abs() <= MAX_DOMAIN_ABS
+                && self.max[c].abs() <= MAX_DOMAIN_ABS
+                && self.max[c] - self.min[c] >= MIN_DOMAIN_WIDTH
+        })
+    }
+}
+
+/// The fields of a LUT other than its lattice.
+#[derive(Clone, Copy, Debug)]
+pub struct LutHeader<'a> {
+    /// Lattice edge length N.
+    pub size: usize,
+    pub title: &'a str,
+    pub domain: LutDomain,
+}
+impl<'a> LutHeader<'a> {
+    /// A LUT of edge length `size` over the unit domain.
+    pub fn unit(size: usize, title: &'a str) -> Self {
+        Self {
+            size,
+            title,
+            domain: LutDomain::UNIT,
+        }
+    }
+    /// Fails for a size or domain out of range.
+    fn check(&self) -> Result<(), CubeError> {
+        if !(LUT_MIN_SIZE..=LUT_MAX_SIZE).contains(&self.size) {
+            return Err(CubeError::Size(self.size));
+        }
+        if !self.domain.is_valid() {
+            return Err(CubeError::Domain { line: None });
+        }
+        Ok(())
+    }
 }
 fn sanitize_title(title: &str) -> String {
     let kept: String = title
@@ -212,7 +257,7 @@ fn sanitize_title(title: &str) -> String {
 fn node_count(size: usize) -> usize {
     size * size * size
 }
-fn fnv1a(size: u8, min: [f32; 3], max: [f32; 3], texels: &[u16]) -> u64 {
+fn fnv1a(size: u8, domain: LutDomain, texels: &[u16]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut feed = |bytes: &[u8]| {
         for byte in bytes {
@@ -220,7 +265,7 @@ fn fnv1a(size: u8, min: [f32; 3], max: [f32; 3], texels: &[u16]) -> u64 {
         }
     };
     feed(&[size]);
-    for v in min.iter().chain(&max) {
+    for v in domain.min.iter().chain(&domain.max) {
         feed(&v.to_bits().to_le_bytes());
     }
     for t in texels {
@@ -250,19 +295,13 @@ fn tetra_order(f: [f32; 3]) -> [usize; 3] {
 
 impl CubeLut {
     /// Validate and build. `texels` are f16 bits in lattice order.
-    pub fn new(
-        size: usize,
-        title: &str,
-        domain_min: [f32; 3],
-        domain_max: [f32; 3],
-        texels: Vec<u16>,
-    ) -> Result<Self, CubeError> {
-        if !(LUT_MIN_SIZE..=LUT_MAX_SIZE).contains(&size) {
-            return Err(CubeError::Size(size));
-        }
-        if !domain_is_valid(domain_min, domain_max) {
-            return Err(CubeError::Domain { line: None });
-        }
+    pub fn new(header: LutHeader<'_>, texels: Vec<u16>) -> Result<Self, CubeError> {
+        header.check()?;
+        let LutHeader {
+            size,
+            title,
+            domain,
+        } = header;
         let expected = 3 * node_count(size);
         if texels.len() != expected {
             return Err(CubeError::TexelCount {
@@ -277,12 +316,12 @@ impl CubeLut {
             return Err(CubeError::TexelValue);
         }
         let size = size as u8;
-        let hash = fnv1a(size, domain_min, domain_max, &texels);
+        let hash = fnv1a(size, domain, &texels);
         Ok(Self {
             size,
             title: sanitize_title(title),
-            domain_min,
-            domain_max,
+            domain_min: domain.min,
+            domain_max: domain.max,
             texels: texels.into_boxed_slice(),
             hash,
         })
@@ -299,6 +338,12 @@ impl CubeLut {
     }
     pub fn domain_max(&self) -> [f32; 3] {
         self.domain_max
+    }
+    pub fn domain(&self) -> LutDomain {
+        LutDomain {
+            min: self.domain_min,
+            max: self.domain_max,
+        }
     }
     /// f16 bits, `3 * N^3` values, red fastest, then green, then blue.
     pub fn texels(&self) -> &[u16] {
@@ -348,499 +393,6 @@ impl CubeLut {
 /// Exponent-bit test, identical to `any_nonfinite3` in WGSL.
 pub(crate) fn any_nonfinite3(v: [f32; 3]) -> bool {
     v.iter().any(|x| x.to_bits() & 0x7f80_0000 == 0x7f80_0000)
-}
-
-// ---------------------------------------------------------------------------
-// .cube parser
-
-/// Parse a `.cube` file. Pure: no I/O. See `docs/pointwise.md` for the grammar.
-pub fn parse_cube(bytes: &[u8]) -> Result<CubeLut, CubeError> {
-    if bytes.len() > MAX_CUBE_BYTES {
-        return Err(CubeError::TooLarge);
-    }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    // Meaningful lines are ASCII; stray bytes only degrade titles or fail numbers.
-    let text = String::from_utf8_lossy(bytes);
-    let mut parser = CubeParser::default();
-    for (index, raw) in text.split('\n').enumerate() {
-        parser.line(index + 1, raw)?;
-    }
-    parser.finish()
-}
-
-#[derive(Default)]
-struct CubeParser {
-    size: usize,
-    title: Option<String>,
-    domain_min: Option<[f32; 3]>,
-    domain_max: Option<[f32; 3]>,
-    input_range: bool,
-    domain_line: usize,
-    texels: Vec<u16>,
-    rows: usize,
-    last_data_line: usize,
-}
-fn truncated(name: &str) -> String {
-    name.chars().take(32).collect()
-}
-fn parse_value(token: &str, line: usize) -> Result<f32, CubeError> {
-    let first = token.as_bytes()[0];
-    if !(first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.')) {
-        return Err(CubeError::BadNumber { line });
-    }
-    let value: f32 = token.parse().map_err(|_| CubeError::BadNumber { line })?;
-    if value.is_finite() && value.abs() <= MAX_LUT_VALUE {
-        Ok(value)
-    } else {
-        Err(CubeError::ValueOutOfRange { line })
-    }
-}
-fn parse_numbers<const N: usize>(
-    rest: &str,
-    line: usize,
-    name: &str,
-) -> Result<[f32; N], CubeError> {
-    let bad = || CubeError::BadArguments {
-        line,
-        name: truncated(name),
-        count: N,
-    };
-    let mut tokens = rest.split_ascii_whitespace();
-    let mut out = [0.0; N];
-    for slot in &mut out {
-        *slot = parse_value(tokens.next().ok_or_else(bad)?, line)?;
-    }
-    if tokens.next().is_some() {
-        return Err(bad());
-    }
-    Ok(out)
-}
-fn parse_title(rest: &str) -> String {
-    let text = match rest.strip_prefix('"') {
-        Some(inner) => inner.rfind('"').map_or(inner, |end| &inner[..end]),
-        None => rest,
-    };
-    sanitize_title(text)
-}
-impl CubeParser {
-    fn line(&mut self, line: usize, raw: &str) -> Result<(), CubeError> {
-        let text = raw.strip_suffix('\r').unwrap_or(raw);
-        if text.contains('\r') {
-            return Err(CubeError::LineEndings { line });
-        }
-        if text.len() > MAX_LINE_BYTES {
-            return Err(CubeError::LineTooLong { line });
-        }
-        let content = text.split('#').next().unwrap_or("");
-        if content.chars().any(|c| c.is_control() && c != '\t') {
-            return Err(CubeError::ControlCharacter { line });
-        }
-        let content = content.trim_matches(|c: char| c.is_ascii_whitespace());
-        match content.chars().next() {
-            None => Ok(()),
-            Some(c) if c.is_ascii_alphabetic() || c == '_' => self.keyword(line, content),
-            Some(_) => self.data_row(line, content),
-        }
-    }
-    fn keyword(&mut self, line: usize, content: &str) -> Result<(), CubeError> {
-        let (name, rest) = content
-            .split_once(|c: char| c.is_ascii_whitespace())
-            .map_or((content, ""), |(name, rest)| (name, rest.trim()));
-        let upper = name.to_ascii_uppercase();
-        let known = matches!(
-            upper.as_str(),
-            "TITLE" | "LUT_3D_SIZE" | "DOMAIN_MIN" | "DOMAIN_MAX" | "LUT_3D_INPUT_RANGE"
-        );
-        if upper == "LUT_1D_SIZE" {
-            return Err(CubeError::Unsupported1D { line });
-        }
-        if !known {
-            return Err(CubeError::UnsupportedKeyword {
-                line,
-                name: truncated(name),
-            });
-        }
-        if self.rows > 0 {
-            return Err(CubeError::HeaderAfterData { line, name: upper });
-        }
-        match upper.as_str() {
-            "TITLE" => self.set_title(line, rest),
-            "LUT_3D_SIZE" => self.set_size(line, rest),
-            "LUT_3D_INPUT_RANGE" => self.set_input_range(line, rest),
-            _ => self.set_domain(line, &upper, rest),
-        }
-    }
-    fn duplicate(line: usize, name: &str) -> CubeError {
-        CubeError::DuplicateKeyword {
-            line,
-            name: name.to_owned(),
-        }
-    }
-    fn set_title(&mut self, line: usize, rest: &str) -> Result<(), CubeError> {
-        if self.title.is_some() {
-            return Err(Self::duplicate(line, "TITLE"));
-        }
-        self.title = Some(parse_title(rest));
-        Ok(())
-    }
-    fn set_size(&mut self, line: usize, rest: &str) -> Result<(), CubeError> {
-        if self.size != 0 {
-            return Err(Self::duplicate(line, "LUT_3D_SIZE"));
-        }
-        let bad = CubeError::BadSize { line };
-        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad);
-        }
-        let size: usize = rest.parse().map_err(|_| bad.clone())?;
-        if !(LUT_MIN_SIZE..=LUT_MAX_SIZE).contains(&size) {
-            return Err(bad);
-        }
-        self.size = size;
-        // Allocate only after the size is validated.
-        self.texels = Vec::with_capacity(3 * node_count(size));
-        Ok(())
-    }
-    fn set_input_range(&mut self, line: usize, rest: &str) -> Result<(), CubeError> {
-        if self.input_range {
-            return Err(Self::duplicate(line, "LUT_3D_INPUT_RANGE"));
-        }
-        if self.domain_min.is_some() || self.domain_max.is_some() {
-            return Err(CubeError::RangeConflict { line });
-        }
-        let [lo, hi] = parse_numbers(rest, line, "LUT_3D_INPUT_RANGE")?;
-        self.input_range = true;
-        self.domain_min = Some([lo; 3]);
-        self.domain_max = Some([hi; 3]);
-        self.domain_line = line;
-        Ok(())
-    }
-    fn set_domain(&mut self, line: usize, name: &str, rest: &str) -> Result<(), CubeError> {
-        if self.input_range {
-            return Err(CubeError::RangeConflict { line });
-        }
-        let slot = if name == "DOMAIN_MIN" {
-            &mut self.domain_min
-        } else {
-            &mut self.domain_max
-        };
-        if slot.is_some() {
-            return Err(Self::duplicate(line, name));
-        }
-        *slot = Some(parse_numbers(rest, line, name)?);
-        self.domain_line = line;
-        Ok(())
-    }
-    fn domain(&self) -> Result<([f32; 3], [f32; 3]), CubeError> {
-        let min = self.domain_min.unwrap_or([0.0; 3]);
-        let max = self.domain_max.unwrap_or([1.0; 3]);
-        if domain_is_valid(min, max) {
-            Ok((min, max))
-        } else {
-            Err(CubeError::Domain {
-                line: Some(self.domain_line),
-            })
-        }
-    }
-    fn data_row(&mut self, line: usize, content: &str) -> Result<(), CubeError> {
-        if self.size == 0 {
-            return Err(CubeError::MissingSize);
-        }
-        if self.rows == 0 {
-            self.domain()?;
-        }
-        if self.rows == node_count(self.size) {
-            return Err(CubeError::ExtraData {
-                line: self.last_data_line,
-            });
-        }
-        let rgb: [f32; 3] = parse_numbers(content, line, "data row")?;
-        self.texels.extend(rgb.map(|v| f16::from_f32(v).to_bits()));
-        self.rows += 1;
-        self.last_data_line = line;
-        Ok(())
-    }
-    fn finish(self) -> Result<CubeLut, CubeError> {
-        if self.size == 0 {
-            return Err(CubeError::MissingSize);
-        }
-        let (min, max) = self.domain()?;
-        let expected = node_count(self.size);
-        if self.rows != expected {
-            return Err(CubeError::ShortData {
-                expected,
-                found: self.rows,
-            });
-        }
-        let title = self.title.unwrap_or_default();
-        CubeLut::new(self.size, &title, min, max, self.texels)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Slot in the edit model
-
-/// The LUT of the Finishing section. A non-nullable enum so that a preset
-/// patch can express "clear the LUT" (`Option<Arc<_>>` would serialize `None`
-/// as `null`, which reads back as "field absent").
-#[derive(Clone, Debug, Default)]
-pub enum LutSlot {
-    #[default]
-    None,
-    Cube(Arc<CubeLut>),
-}
-impl PartialEq for LutSlot {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::None, Self::None) => true,
-            (Self::Cube(a), Self::Cube(b)) => Arc::ptr_eq(a, b) || a == b,
-            _ => false,
-        }
-    }
-}
-impl LutSlot {
-    pub fn cube(&self) -> Option<&Arc<CubeLut>> {
-        match self {
-            Self::None => None,
-            Self::Cube(lut) => Some(lut),
-        }
-    }
-    /// Reuse `current`'s `Arc` when this is the same LUT (lattice and title), so
-    /// an identical load or preset creates no undo step and no GPU upload.
-    pub fn interned(self, current: &Self) -> Self {
-        match (&self, current) {
-            (Self::Cube(a), Self::Cube(b)) if a.same_lattice(b) && a.title == b.title => {
-                current.clone()
-            }
-            _ => self,
-        }
-    }
-    /// Conservative heap estimate; shared `Arc`s are deliberately not deduplicated.
-    pub fn estimated_bytes(&self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Cube(lut) => {
-                std::mem::size_of::<CubeLut>() + lut.texels.len() * 2 + lut.title.len()
-            }
-        }
-    }
-    /// Constant-time: the other invariants hold by construction.
-    fn check(&self) -> Result<(), ModelError> {
-        let Self::Cube(lut) = self else { return Ok(()) };
-        let size = lut.size();
-        if !(LUT_MIN_SIZE..=LUT_MAX_SIZE).contains(&size)
-            || lut.texels.len() != 3 * node_count(size)
-        {
-            return Err(ModelError("invalid LUT".into()));
-        }
-        Ok(())
-    }
-}
-impl Validate for LutSlot {
-    fn validate(&self) -> Result<(), ModelError> {
-        self.check()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Preset embedding
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-enum WireOut<'a> {
-    None,
-    Cube {
-        title: &'a str,
-        size: usize,
-        domain_min: [f32; 3],
-        domain_max: [f32; 3],
-        encoding: &'static str,
-        data: String,
-    },
-}
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-enum WireIn {
-    None {},
-    Cube {
-        #[serde(default)]
-        title: String,
-        size: usize,
-        domain_min: [f32; 3],
-        domain_max: [f32; 3],
-        encoding: String,
-        data: String,
-    },
-}
-impl Serialize for LutSlot {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::None => WireOut::None.serialize(serializer),
-            Self::Cube(lut) => WireOut::Cube {
-                title: &lut.title,
-                size: lut.size(),
-                domain_min: lut.domain_min,
-                domain_max: lut.domain_max,
-                encoding: EMBED_ENCODING,
-                data: lut.to_embedded(),
-            }
-            .serialize(serializer),
-        }
-    }
-}
-impl<'de> Deserialize<'de> for LutSlot {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match WireIn::deserialize(deserializer)? {
-            WireIn::None {} => Ok(Self::None),
-            WireIn::Cube {
-                title,
-                size,
-                domain_min,
-                domain_max,
-                encoding,
-                data,
-            } => CubeLut::from_embedded(&title, size, domain_min, domain_max, &encoding, &data)
-                .map(|lut| Self::Cube(Arc::new(lut)))
-                .map_err(D::Error::custom),
-        }
-    }
-}
-
-const fn corrupt() -> CubeError {
-    CubeError::Embedded("LUT data is corrupt")
-}
-/// Largest compressed payload accepted for `raw_len` raw bytes.
-fn compressed_max(raw_len: usize) -> usize {
-    raw_len + raw_len / 1000 + 64
-}
-fn base64_max(raw_len: usize) -> usize {
-    4 * compressed_max(raw_len).div_ceil(3)
-}
-/// Read exactly `raw_len` bytes, producing at most `raw_len + 1` before giving up.
-fn read_exact_bounded<R: Read>(reader: R, raw_len: usize) -> Result<Vec<u8>, CubeError> {
-    let mut out = Vec::with_capacity(raw_len);
-    let limit = raw_len as u64 + 1;
-    reader
-        .take(limit)
-        .read_to_end(&mut out)
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::UnexpectedEof => CubeError::Embedded("LUT data is truncated"),
-            _ => corrupt(),
-        })?;
-    match out.len().cmp(&raw_len) {
-        std::cmp::Ordering::Less => Err(CubeError::Embedded("LUT data is truncated")),
-        std::cmp::Ordering::Greater => Err(CubeError::Embedded("LUT data is larger than declared")),
-        std::cmp::Ordering::Equal => Ok(out),
-    }
-}
-fn shuffle(texels: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(texels.len() * 2);
-    out.extend(texels.iter().map(|t| t.to_le_bytes()[0]));
-    out.extend(texels.iter().map(|t| t.to_le_bytes()[1]));
-    out
-}
-fn unshuffle(bytes: &[u8]) -> Vec<u16> {
-    let (low, high) = bytes.split_at(bytes.len() / 2);
-    low.iter()
-        .zip(high)
-        .map(|(l, h)| u16::from_le_bytes([*l, *h]))
-        .collect()
-}
-impl CubeLut {
-    /// The `data` field of the embedded form: shuffled f16 bytes, zlib level 6, base64.
-    pub fn to_embedded(&self) -> String {
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
-        // Writing to a Vec cannot fail.
-        encoder
-            .write_all(&shuffle(&self.texels))
-            .expect("in-memory zlib write");
-        base64::encode(&encoder.finish().expect("in-memory zlib finish"))
-    }
-    /// Decode an embedded LUT. Header fields are validated before `data` is touched;
-    /// every allocation is bounded by `size` whatever the compression ratio.
-    pub fn from_embedded(
-        title: &str,
-        size: usize,
-        domain_min: [f32; 3],
-        domain_max: [f32; 3],
-        encoding: &str,
-        data: &str,
-    ) -> Result<Self, CubeError> {
-        if !(LUT_MIN_SIZE..=LUT_MAX_SIZE).contains(&size) {
-            return Err(CubeError::Size(size));
-        }
-        if !domain_is_valid(domain_min, domain_max) {
-            return Err(CubeError::Domain { line: None });
-        }
-        if encoding != EMBED_ENCODING {
-            return Err(CubeError::Embedded("unsupported LUT encoding"));
-        }
-        let raw_len = node_count(size) * 6;
-        if data.len() > base64_max(raw_len) {
-            return Err(CubeError::Embedded("LUT data exceeds the size limit"));
-        }
-        let compressed =
-            base64::decode(data).ok_or(CubeError::Embedded("LUT data is not valid base64"))?;
-        let mut input: &[u8] = &compressed;
-        let bytes = read_exact_bounded(flate2::bufread::ZlibDecoder::new(&mut input), raw_len)?;
-        if !input.is_empty() {
-            return Err(CubeError::Embedded("LUT data has trailing bytes"));
-        }
-        Self::new(size, title, domain_min, domain_max, unshuffle(&bytes))
-    }
-}
-
-/// Strict RFC 4648 base64: standard alphabet, mandatory padding, no whitespace,
-/// canonical trailing bits.
-mod base64 {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    pub(super) fn encode(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let b = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-            let n = b(0) << 16 | b(1) << 8 | b(2);
-            for k in 0..4 {
-                if k <= chunk.len() {
-                    out.push(char::from(ALPHABET[(n >> (18 - 6 * k) & 63) as usize]));
-                } else {
-                    out.push('=');
-                }
-            }
-        }
-        out
-    }
-    fn value(c: u8) -> Option<u32> {
-        ALPHABET.iter().position(|a| *a == c).map(|v| v as u32)
-    }
-    pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
-        let bytes = text.as_bytes();
-        if !bytes.len().is_multiple_of(4) {
-            return None;
-        }
-        let groups = bytes.len() / 4;
-        let mut out = Vec::with_capacity(groups * 3);
-        for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-            let pad = if index + 1 == groups {
-                chunk.iter().rev().take_while(|c| **c == b'=').count()
-            } else {
-                0
-            };
-            if pad > 2 {
-                return None;
-            }
-            let mut n = 0_u32;
-            for c in &chunk[..4 - pad] {
-                n = n << 6 | value(*c)?;
-            }
-            n <<= 6 * pad as u32;
-            // Unused low bits must be zero, or the encoding is not canonical.
-            if n & ((1 << (8 * pad)) - 1) != 0 {
-                return None;
-            }
-            out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
-        }
-        Some(out)
-    }
 }
 
 #[cfg(test)]

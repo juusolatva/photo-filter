@@ -1,9 +1,12 @@
 use super::*;
-use filter_core::{edit::EditState, lut::LutSlot};
+use filter_core::{
+    edit::EditState,
+    lut::{LutHeader, LutSlot},
+};
 
 fn adjustments(n: usize) -> BasicAdjustments {
     let texels = (0..3 * n * n * n).map(|_| 0x3800).collect();
-    let lut = CubeLut::new(n, "flat", [0.0; 3], [1.0; 3], texels).unwrap();
+    let lut = CubeLut::new(LutHeader::unit(n, "flat"), texels).unwrap();
     let mut edit = EditState::default();
     edit.finishing.lut = LutSlot::Cube(Arc::new(lut));
     BasicAdjustments::new(&edit).unwrap()

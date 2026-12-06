@@ -11,6 +11,16 @@ use std::{
     },
 };
 
+/// An export captured when its save dialog closed: the source and adjustment
+/// snapshot to render, and where and how to write it.
+pub struct ExportSpec {
+    pub source: Arc<DecodedImage>,
+    pub adjustments: BasicAdjustments,
+    pub path: PathBuf,
+    pub format: ExportFormat,
+    pub resize: ExportResize,
+}
+
 pub enum ExportResult {
     Saved(PathBuf),
     Cancelled,
@@ -24,25 +34,16 @@ pub struct ExportJob {
     result: mpsc::Receiver<ExportResult>,
 }
 impl ExportJob {
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
         device: wgpu::Device,
         queue: wgpu::Queue,
-        source: Arc<DecodedImage>,
-        adjustments: BasicAdjustments,
-        path: PathBuf,
-        format: ExportFormat,
-        resize: ExportResize,
+        spec: ExportSpec,
         ctx: eframe::egui::Context,
     ) -> Result<Self> {
-        format.validate_path(&path)?;
-        resize.dimensions(source.buffer.width(), source.buffer.height())?;
-        let plan = TilePlan::new(
-            source.buffer.width(),
-            source.buffer.height(),
-            &device.limits(),
-            1024,
-        )?;
+        let (width, height) = (spec.source.buffer.width(), spec.source.buffer.height());
+        spec.format.validate_path(&spec.path)?;
+        spec.resize.dimensions(width, height)?;
+        let plan = TilePlan::new(width, height, &device.limits(), 1024)?;
         let total = plan.tile_count() + 1;
         let completed = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -56,23 +57,23 @@ impl ExportJob {
         std::thread::Builder::new()
             .name("image-export".into())
             .spawn(move || {
-                let result = export_image(
-                    &device,
-                    &queue,
-                    &source.buffer,
-                    source.exif_bytes.as_deref(),
-                    &adjustments,
-                    &path,
-                    format,
+                let work = ExportWork {
+                    source: &spec.source.buffer,
+                    exif: spec.source.exif_bytes.as_deref(),
+                    adjustments: &spec.adjustments,
+                    path: &spec.path,
+                    format: spec.format,
+                    resize: spec.resize,
                     plan,
-                    &cancel,
-                    &completed,
-                    resize,
-                );
-                let message = match result {
+                };
+                let progress = Progress {
+                    cancel: &cancel,
+                    completed: &completed,
+                };
+                let message = match export_image(&device, &queue, &work, progress) {
                     Ok(()) => {
                         completed.fetch_add(1, Ordering::Relaxed);
-                        ExportResult::Saved(path)
+                        ExportResult::Saved(spec.path)
                     }
                     // Only a requested cancellation reads as cancelled; a genuine
                     // failure racing the cancel request is still reported.
@@ -110,27 +111,54 @@ impl Drop for ExportJob {
     }
 }
 
-/// Render `source` tile by tile and write it as `format`, reduced to `resize`.
-/// Headless: the GPU half is `TiledRenderer::render_bands`, the file half
-/// `filter_io::write_export`.
-#[allow(clippy::too_many_arguments)]
+/// One export's inputs, borrowed by the worker.
+struct ExportWork<'a> {
+    source: &'a filter_core::ImageBuffer,
+    exif: Option<&'a [u8]>,
+    adjustments: &'a BasicAdjustments,
+    path: &'a std::path::Path,
+    format: ExportFormat,
+    resize: ExportResize,
+    plan: TilePlan,
+}
+
+/// State shared with the UI: the cancel request and the completed tile count.
+#[derive(Clone, Copy)]
+struct Progress<'a> {
+    cancel: &'a AtomicBool,
+    completed: &'a AtomicU64,
+}
+
+/// Render the source tile by tile and write it as the format, reduced to the
+/// resize. Headless: the GPU half is `TiledRenderer::render_bands`, the file
+/// half `filter_io::write_export`.
 fn export_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    source: &filter_core::ImageBuffer,
-    exif: Option<&[u8]>,
-    adjustments: &BasicAdjustments,
-    path: &std::path::Path,
-    format: ExportFormat,
-    plan: TilePlan,
-    cancel: &AtomicBool,
-    completed: &AtomicU64,
-    resize: ExportResize,
+    work: &ExportWork<'_>,
+    progress: Progress<'_>,
 ) -> Result<()> {
+    let ExportWork {
+        source,
+        exif,
+        adjustments,
+        path,
+        format,
+        resize,
+        ref plan,
+    } = *work;
     let renderer = TiledRenderer::new(device);
-    let bands = renderer.render_bands(device, queue, source, adjustments, &plan, cancel, || {
-        completed.fetch_add(1, Ordering::Relaxed);
-    });
+    let bands = renderer.render_bands(
+        device,
+        queue,
+        source,
+        adjustments,
+        plan,
+        progress.cancel,
+        || {
+            progress.completed.fetch_add(1, Ordering::Relaxed);
+        },
+    );
     filter_io::write_export(
         path,
         format,
@@ -138,7 +166,7 @@ fn export_image(
         resize,
         exif,
         bands,
-        cancel,
+        progress.cancel,
     )
 }
 

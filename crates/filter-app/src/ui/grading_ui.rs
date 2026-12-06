@@ -65,7 +65,6 @@ impl GradingUi {
             &mut color.scalars.grading_balance,
             "Balance",
             Spec::SIGNED,
-            None,
         );
         changed | self.reset_buttons(ui, color)
     }
@@ -97,58 +96,47 @@ impl GradingUi {
 }
 
 fn wheel_sliders(ui: &mut egui::Ui, wheel: &mut GradingWheel) -> bool {
-    let mut changed = slider(ui, &mut wheel.hue, "Hue", Spec::HUE, Some(hue_track));
-    changed |= slider(
-        ui,
-        &mut wheel.chroma,
-        "Chroma",
-        Spec::CHROMA,
-        Some(chroma_track),
-    );
-    changed
-        | slider(
-            ui,
-            &mut wheel.lightness,
-            "Lightness",
-            Spec::SIGNED,
-            Some(lightness_track),
-        )
+    let mut changed = slider(ui, &mut wheel.hue, "Hue", Spec::HUE);
+    changed |= slider(ui, &mut wheel.chroma, "Chroma", Spec::CHROMA);
+    changed | slider(ui, &mut wheel.lightness, "Lightness", Spec::LIGHTNESS)
 }
 
-/// Slider range and display/parse functions.
+/// Slider range, display/parse functions and the gradient under the track.
 #[derive(Clone, Copy)]
 struct Spec {
     range: (f32, f32),
     format: fn(f64) -> String,
     parse: fn(&str) -> Option<f64>,
+    track: Option<Track>,
 }
 impl Spec {
     const HUE: Self = Self {
         range: (0.0, 1.0),
         format: degrees_text,
         parse: parse_degrees,
+        track: Some(hue_track),
     };
     const CHROMA: Self = Self {
         range: (0.0, 1.0),
         format: chroma_text,
         parse: parse_chroma,
+        track: Some(chroma_track),
     };
     const SIGNED: Self = Self {
         range: (-1.0, 1.0),
         format: percent,
         parse: parse_signed,
+        track: None,
+    };
+    const LIGHTNESS: Self = Self {
+        track: Some(lightness_track),
+        ..Self::SIGNED
     };
 }
 
 type Track = fn(&mut egui::Ui, egui::Rect);
 
-fn slider(
-    ui: &mut egui::Ui,
-    value: &mut f32,
-    label: &str,
-    spec: Spec,
-    track: Option<Track>,
-) -> bool {
+fn slider(ui: &mut egui::Ui, value: &mut f32, label: &str, spec: Spec) -> bool {
     let width = (ui.available_width() - 110.0).max(60.0);
     ui.spacing_mut().slider_width = width;
     let response = ui.add(
@@ -158,22 +146,11 @@ fn slider(
             .text(label)
             .update_while_editing(false),
     );
-    if let Some(track) = track {
-        let left = response.rect.left();
-        track(
-            ui,
-            egui::Rect::from_min_max(
-                egui::pos2(left, response.rect.bottom() - TRACK),
-                egui::pos2(left + width, response.rect.bottom()),
-            ),
-        );
+    if let Some(track) = spec.track {
+        track(ui, crate::ui::slider::track_strip(&response, width, TRACK));
     }
     // Double-click returns a slider to zero.
-    let reset = crate::ui::slider::double_clicked(ui, &response) && *value != 0.0;
-    if reset {
-        *value = 0.0;
-    }
-    response.changed() || reset
+    crate::ui::slider::changed_or_reset(ui, &response, value)
 }
 /// Rainbow colors at each stop boundary; static, so computed once.
 fn rainbow() -> &'static [egui::Color32; RAINBOW_STOPS + 1] {

@@ -91,10 +91,14 @@ pub fn decode(path: &Path) -> Result<DecodedImage> {
         None => ColorProfile::new_srgb(),
     };
     let mut warnings = Vec::new();
-    if source.lut_a_to_b_perceptual.is_some()
-        || source.lut_a_to_b_colorimetric.is_some()
-        || source.lut_a_to_b_saturation.is_some()
-    {
+    let lut_profile = [
+        &source.lut_a_to_b_perceptual,
+        &source.lut_a_to_b_colorimetric,
+        &source.lut_a_to_b_saturation,
+    ]
+    .iter()
+    .any(|lut| lut.is_some());
+    if lut_profile {
         warnings.push("ICC LUT profile: color conversion may clamp extended-range values".into());
     }
     let pixels = convert_to_working(rgba.as_raw(), &source)?;

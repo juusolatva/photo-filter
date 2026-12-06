@@ -63,10 +63,9 @@ pub fn set_monochrome(color: &mut ColorScalars, on: bool) -> bool {
         return false;
     }
     color.monochrome = on;
-    if !on
-        && color.channel_mixer[0] == color.channel_mixer[1]
-        && color.channel_mixer[1] == color.channel_mixer[2]
-    {
+    let rows = &color.channel_mixer;
+    let black_and_white = rows.iter().all(|row| *row == rows[0]);
+    if !on && black_and_white {
         color.channel_mixer = IDENTITY;
     }
     true
@@ -164,36 +163,42 @@ fn sum_label(ui: &mut egui::Ui, sum: f32) {
 
 fn gray_controls(ui: &mut egui::Ui, mixer: &mut Matrix3) -> bool {
     ui.weak("Gray = weighted sum of linear sRGB channels.");
-    let mut changed = false;
     let weights = mono_weights(mixer);
-    for (channel, name) in CHANNELS.iter().enumerate() {
-        let mut value = weights[channel];
-        let width = (ui.available_width() - 110.0).max(60.0);
-        ui.spacing_mut().slider_width = width;
-        let response = ui.add(
-            egui::Slider::new(&mut value, -MIXER_LIMIT..=MIXER_LIMIT)
-                .custom_formatter(|v, _| percent_text(v))
-                .custom_parser(parse_percent)
-                .text(*name)
-                .update_while_editing(false),
-        );
-        // Double-click restores this channel's luminance weight, its value for
-        // the identity mixer.
-        let default = SRGB_LUMA[channel];
-        if crate::ui::slider::double_clicked(ui, &response) && (value - default).abs() > 1e-6 {
-            value = default;
-            set_gray_weight(mixer, channel, value);
-            changed = true;
-        } else if response.changed() {
-            set_gray_weight(mixer, channel, value);
-            changed = true;
-        }
+    let mut changed = false;
+    for (channel, weight) in weights.into_iter().enumerate() {
+        changed |= gray_slider(ui, mixer, channel, weight);
     }
-    let total = row_sum(&weights);
     ui.horizontal(|ui| {
         ui.label("Sum");
-        sum_label(ui, total);
+        sum_label(ui, row_sum(&weights));
     });
+    changed | bw_preset_buttons(ui, mixer)
+}
+
+/// One channel's gray weight, currently `value`. Double-click restores its
+/// luminance weight, its value for the identity mixer.
+fn gray_slider(ui: &mut egui::Ui, mixer: &mut Matrix3, channel: usize, mut value: f32) -> bool {
+    ui.spacing_mut().slider_width = (ui.available_width() - 110.0).max(60.0);
+    let response = ui.add(
+        egui::Slider::new(&mut value, -MIXER_LIMIT..=MIXER_LIMIT)
+            .custom_formatter(|v, _| percent_text(v))
+            .custom_parser(parse_percent)
+            .text(CHANNELS[channel])
+            .update_while_editing(false),
+    );
+    let default = SRGB_LUMA[channel];
+    if crate::ui::slider::double_clicked(ui, &response) && (value - default).abs() > 1e-6 {
+        value = default;
+    } else if !response.changed() {
+        return false;
+    }
+    set_gray_weight(mixer, channel, value);
+    true
+}
+
+/// Buttons that load a black-and-white mix into all three rows.
+fn bw_preset_buttons(ui: &mut egui::Ui, mixer: &mut Matrix3) -> bool {
+    let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         for (name, preset) in BW_PRESETS {
             if ui.button(name).clicked() {

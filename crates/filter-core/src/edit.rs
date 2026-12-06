@@ -165,10 +165,9 @@ impl Default for Curve {
 pub const CURVE_Y_RANGE: std::ops::RangeInclusive<f32> = -1.0..=2.0;
 impl Validate for Curve {
     fn validate(&self) -> Result<(), ModelError> {
-        if !(2..=1024).contains(&self.0.len())
-            || self.0.first().map(|p| p[0]) != Some(0.0)
-            || self.0.last().map(|p| p[0]) != Some(1.0)
-        {
+        let endpoints =
+            self.0.first().map(|p| p[0]) == Some(0.0) && self.0.last().map(|p| p[0]) == Some(1.0);
+        if !(2..=1024).contains(&self.0.len()) || !endpoints {
             return Err(ModelError(
                 "curve needs 2..=1024 points with x endpoints 0 and 1".into(),
             ));
@@ -256,23 +255,20 @@ pub struct ColorPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grading: Option<[Option<GradingWheel>; 3]>,
 }
+/// Replace each entry of `targets` whose patch entry is set.
+fn merge_entries<T: Clone, const N: usize>(targets: &mut [T; N], patch: Option<&[Option<T>; N]>) {
+    let Some(patch) = patch else { return };
+    for (target, entry) in targets.iter_mut().zip(patch) {
+        if let Some(entry) = entry {
+            *target = entry.clone();
+        }
+    }
+}
 impl Color {
     pub(crate) fn merge(&mut self, patch: &ColorPatch) {
         self.scalars.merge(&patch.scalars);
-        if let Some(bands) = &patch.hsl {
-            for (target, band) in self.hsl.iter_mut().zip(bands) {
-                if let Some(band) = band {
-                    *target = band.clone();
-                }
-            }
-        }
-        if let Some(wheels) = &patch.grading {
-            for (target, wheel) in self.grading.iter_mut().zip(wheels) {
-                if let Some(wheel) = wheel {
-                    *target = wheel.clone();
-                }
-            }
-        }
+        merge_entries(&mut self.hsl, patch.hsl.as_ref());
+        merge_entries(&mut self.grading, patch.grading.as_ref());
     }
     pub(crate) fn patch(&self) -> ColorPatch {
         ColorPatch {

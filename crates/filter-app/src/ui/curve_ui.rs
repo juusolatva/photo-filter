@@ -162,31 +162,21 @@ impl CurveUi {
         let response = response.on_hover_text(
             "Click to add a point · drag to move · double-click or right-click to remove",
         );
-        let to_curve = |pos: egui::Pos2| {
-            [
-                (pos.x - rect.left()) / rect.width(),
-                (rect.bottom() - pos.y) / rect.height(),
-            ]
-        };
-        let radius = [GRAB / rect.width(), GRAB / rect.height()];
+        let plot = Plot { rect };
         let curve = self.channel.curve(curves);
-        let changed = self.interact(&response, curve, to_curve, radius);
+        let changed = self.interact(&response, curve, plot);
         let hovered = response
             .hover_pos()
-            .and_then(|pos| nearest(curve, to_curve(pos), radius));
+            .and_then(|pos| plot.nearest(curve, pos));
         let line = Samples::for_curve(
             &mut self.samples,
             curve,
             (rect.width() as usize).clamp(64, 512),
         );
-        paint(
-            ui,
-            rect,
-            curve,
-            line,
-            self.channel,
-            self.dragging.or(hovered),
-        );
+        let color = self.channel.color();
+        plot.paint_grid(ui);
+        plot.paint_line(ui, line, color);
+        plot.paint_points(ui, curve, (color, self.dragging.or(hovered)));
         let focus = self.dragging.or(hovered).and_then(|i| curve.0.get(i));
         ui.label(match focus {
             Some([x, y]) => format!("Input {:.0} → output {:.0}", x * 255.0, y * 255.0),
@@ -202,104 +192,163 @@ impl CurveUi {
         }
         changed || reset
     }
-    fn interact(
-        &mut self,
-        response: &egui::Response,
-        curve: &mut Curve,
-        to_curve: impl Fn(egui::Pos2) -> [f32; 2],
-        radius: [f32; 2],
-    ) -> bool {
-        let press = response.interact_pointer_pos().map(&to_curve);
-        let mut changed = false;
-        if response.drag_started_by(egui::PointerButton::Primary)
-            && let Some(origin) = response.ctx.input(|i| i.pointer.press_origin())
-        {
-            let at = to_curve(origin);
-            self.dragging = nearest(curve, at, radius).or_else(|| {
-                let inserted = insert(curve, at);
-                changed |= inserted.is_some();
-                inserted
-            });
-        }
-        if let (Some(index), Some(pos), true) = (self.dragging, press, response.dragged()) {
-            // An undo during the drag may have replaced the curve.
-            if index < curve.0.len() {
-                let before = curve.0[index];
-                move_point(curve, index, pos);
-                changed |= curve.0[index] != before;
-            }
-        }
+    fn interact(&mut self, response: &egui::Response, curve: &mut Curve, plot: Plot) -> bool {
+        let press = response.interact_pointer_pos();
+        let mut changed = self.start_drag(response, curve, plot);
+        changed |= self.drag(response, curve, press.map(|pos| plot.to_curve(pos)));
         if response.drag_stopped() {
             self.dragging = None;
         }
         if let Some(pos) = press {
-            let near = nearest(curve, pos, radius);
-            if response.double_clicked() || response.secondary_clicked() {
-                changed |= near.is_some_and(|i| remove(curve, i));
-            } else if response.clicked() && near.is_none() {
-                changed |= insert(curve, pos).is_some();
-            }
+            changed |= click(response, curve, plot, pos);
         }
         changed
     }
+    /// A primary drag grabs the point under the press, or inserts one there.
+    /// Returns whether a point was inserted.
+    fn start_drag(&mut self, response: &egui::Response, curve: &mut Curve, plot: Plot) -> bool {
+        if !response.drag_started_by(egui::PointerButton::Primary) {
+            return false;
+        }
+        let Some(origin) = response.ctx.input(|i| i.pointer.press_origin()) else {
+            return false;
+        };
+        if let Some(index) = plot.nearest(curve, origin) {
+            self.dragging = Some(index);
+            return false;
+        }
+        self.dragging = insert(curve, plot.to_curve(origin));
+        self.dragging.is_some()
+    }
+    /// Move the dragged point to `press`; returns whether it moved.
+    fn drag(
+        &mut self,
+        response: &egui::Response,
+        curve: &mut Curve,
+        press: Option<[f32; 2]>,
+    ) -> bool {
+        let (Some(index), Some(pos)) = (self.dragging, press) else {
+            return false;
+        };
+        // An undo during the drag may have replaced the curve.
+        if !response.dragged() || index >= curve.0.len() {
+            return false;
+        }
+        let before = curve.0[index];
+        move_point(curve, index, pos);
+        curve.0[index] != before
+    }
 }
 
-fn paint(
-    ui: &egui::Ui,
+/// A double or secondary click at `pos` removes the point there; a plain click
+/// away from every point adds one. Returns whether the curve changed.
+fn click(response: &egui::Response, curve: &mut Curve, plot: Plot, pos: egui::Pos2) -> bool {
+    let near = plot.nearest(curve, pos);
+    if response.double_clicked() || response.secondary_clicked() {
+        near.is_some_and(|i| remove(curve, i))
+    } else if response.clicked() && near.is_none() {
+        insert(curve, plot.to_curve(pos)).is_some()
+    } else {
+        false
+    }
+}
+
+/// The square plot on screen, mapping between points and curve units.
+#[derive(Clone, Copy)]
+struct Plot {
     rect: egui::Rect,
-    curve: &Curve,
-    line: &[[f32; 2]],
-    channel: Channel,
-    active: Option<usize>,
-) {
-    let painter = ui.painter().with_clip_rect(rect.expand(6.0));
-    let to_screen = |[x, y]: [f32; 2]| {
+}
+impl Plot {
+    fn to_curve(self, pos: egui::Pos2) -> [f32; 2] {
+        let rect = self.rect;
+        [
+            (pos.x - rect.left()) / rect.width(),
+            (rect.bottom() - pos.y) / rect.height(),
+        ]
+    }
+    fn to_screen(self, [x, y]: [f32; 2]) -> egui::Pos2 {
+        let rect = self.rect;
         egui::pos2(
             rect.left() + x * rect.width(),
             rect.bottom() - y * rect.height(),
         )
-    };
-    painter.rect_filled(rect, 2.0, egui::Color32::from_gray(28));
-    let grid = egui::Stroke::new(1.0, egui::Color32::from_gray(52));
-    for i in 1..4 {
-        let t = i as f32 / 4.0;
-        painter.vline(rect.left() + t * rect.width(), rect.y_range(), grid);
-        painter.hline(rect.x_range(), rect.bottom() - t * rect.height(), grid);
     }
-    painter.line_segment([to_screen([0.0, 0.0]), to_screen([1.0, 1.0])], grid);
-    let plot = ui.painter().with_clip_rect(rect);
-    plot.add(egui::Shape::line(
-        line.iter().map(|&p| to_screen(p)).collect(),
-        egui::Stroke::new(1.5, channel.color()),
-    ));
-    for (i, &[x, y]) in curve.0.iter().enumerate() {
-        let selected = active == Some(i);
-        let fill = if selected {
-            channel.color()
-        } else {
-            egui::Color32::from_gray(28)
-        };
-        let stroke = egui::Stroke::new(1.5, channel.color());
-        let size = if selected { 5.0 } else { 3.5 };
-        if (0.0..=1.0).contains(&y) {
-            painter.circle(to_screen([x, y]), size, fill, stroke);
-        } else {
-            // An HDR output beyond the plot: pin it to the edge as a triangle
-            // pointing toward its value, where it can still be grabbed.
-            let edge = to_screen([x, y.clamp(0.0, 1.0)]);
-            let toward = if y > 1.0 { -1.0 } else { 1.0 };
-            let s = size + 1.0;
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    edge + egui::vec2(0.0, toward * s),
-                    edge + egui::vec2(-s, -toward * s * 0.6),
-                    edge + egui::vec2(s, -toward * s * 0.6),
-                ],
-                fill,
-                stroke,
+    /// The control point within grabbing distance of screen position `pos`.
+    fn nearest(self, curve: &Curve, pos: egui::Pos2) -> Option<usize> {
+        let radius = [GRAB / self.rect.width(), GRAB / self.rect.height()];
+        nearest(curve, self.to_curve(pos), radius)
+    }
+    /// Background, quarter grid lines and the identity diagonal.
+    fn paint_grid(self, ui: &egui::Ui) {
+        let rect = self.rect;
+        let painter = ui.painter().with_clip_rect(rect.expand(6.0));
+        painter.rect_filled(rect, 2.0, egui::Color32::from_gray(28));
+        let grid = egui::Stroke::new(1.0, egui::Color32::from_gray(52));
+        for i in 1..4 {
+            let t = i as f32 / 4.0;
+            painter.vline(rect.left() + t * rect.width(), rect.y_range(), grid);
+            painter.hline(rect.x_range(), rect.bottom() - t * rect.height(), grid);
+        }
+        painter.line_segment(
+            [self.to_screen([0.0, 0.0]), self.to_screen([1.0, 1.0])],
+            grid,
+        );
+    }
+    /// The sampled curve, clipped to the plot.
+    fn paint_line(self, ui: &egui::Ui, line: &[[f32; 2]], color: egui::Color32) {
+        ui.painter()
+            .with_clip_rect(self.rect)
+            .add(egui::Shape::line(
+                line.iter().map(|&p| self.to_screen(p)).collect(),
+                egui::Stroke::new(1.5, color),
             ));
+    }
+    /// Control points in `color`, the `active` one filled and enlarged.
+    fn paint_points(
+        self,
+        ui: &egui::Ui,
+        curve: &Curve,
+        (color, active): (egui::Color32, Option<usize>),
+    ) {
+        let painter = ui.painter().with_clip_rect(self.rect.expand(6.0));
+        let stroke = egui::Stroke::new(1.5, color);
+        for (i, &[x, y]) in curve.0.iter().enumerate() {
+            let selected = active == Some(i);
+            let fill = if selected {
+                color
+            } else {
+                egui::Color32::from_gray(28)
+            };
+            let size = if selected { 5.0 } else { 3.5 };
+            let at = self.to_screen([x, y.clamp(0.0, 1.0)]);
+            if (0.0..=1.0).contains(&y) {
+                painter.circle(at, size, fill, stroke);
+            } else {
+                // An HDR output beyond the plot: pin it to the edge as a triangle
+                // pointing toward its value, where it can still be grabbed.
+                painter.add(pinned_marker(at, y > 1.0, size + 1.0, (fill, stroke)));
+            }
         }
     }
+}
+
+/// A triangle at the plot edge, pointing up (`above`) or down.
+fn pinned_marker(
+    edge: egui::Pos2,
+    above: bool,
+    s: f32,
+    (fill, stroke): (egui::Color32, egui::Stroke),
+) -> egui::Shape {
+    let toward = if above { -1.0 } else { 1.0 };
+    egui::Shape::convex_polygon(
+        vec![
+            edge + egui::vec2(0.0, toward * s),
+            edge + egui::vec2(-s, -toward * s * 0.6),
+            edge + egui::vec2(s, -toward * s * 0.6),
+        ],
+        fill,
+        stroke,
+    )
 }
 
 #[cfg(test)]

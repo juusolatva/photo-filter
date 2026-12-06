@@ -23,6 +23,26 @@ pub fn double_clicked(ui: &egui::Ui, response: &egui::Response) -> bool {
     clicked
 }
 
+/// Whether `response` changed `value`, resetting it to zero first on a
+/// [`double_clicked`] slider whose value is not already zero.
+pub fn changed_or_reset(ui: &egui::Ui, response: &egui::Response, value: &mut f32) -> bool {
+    let reset = double_clicked(ui, response) && *value != 0.0;
+    if reset {
+        *value = 0.0;
+    }
+    response.changed() || reset
+}
+
+/// The strip of `height` along the bottom of a slider whose track is `width`
+/// wide, for painting a gradient under the track.
+pub fn track_strip(response: &egui::Response, width: f32, height: f32) -> egui::Rect {
+    let rect = response.rect;
+    egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - height),
+        egui::pos2(rect.left() + width, rect.bottom()),
+    )
+}
+
 /// Whether a slider was double-clicked since the last call. egui moves a slider
 /// to the first click, which settles as its own undo step before the reset; the
 /// app uses this to fold that step into the reset.

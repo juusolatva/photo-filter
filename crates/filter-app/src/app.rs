@@ -1,6 +1,6 @@
-use crate::export::{ExportFormat, ExportJob, ExportResize, ExportResult};
+use crate::export::{ExportJob, ExportResult, ExportSpec};
 use crate::history::History;
-use crate::preview::{Preview, RegionPreview};
+use crate::preview::Preview;
 use crate::ui::channel_ui::ChannelUi;
 use crate::ui::clipping::{self, ClippingOverlay};
 use crate::ui::compare::Compare;
@@ -13,7 +13,7 @@ use crate::ui::lut_ui::{Actions as LutActions, Loaded as LoadedLut, LutUi};
 use crate::ui::mixer_ui::MixerUi;
 use crate::ui::preset_ui::{Action as PresetAction, PresetUi};
 use crate::ui::probe_ui::{ProbeUi, source_pixel};
-use crate::view::{ViewInput, ViewState};
+use crate::view::{Canvas, ViewInput, ViewState};
 use anyhow::Context as _;
 use eframe::egui;
 use filter_core::{
@@ -22,7 +22,7 @@ use filter_core::{
     edit::{EditState, ModelError},
     preset::Preset,
 };
-use filter_gpu::{FrameUpdates, ViewportRenderer};
+use filter_gpu::ViewportRenderer;
 use filter_io::DecodedImage;
 use std::{
     path::PathBuf,
@@ -30,11 +30,12 @@ use std::{
     time::Duration,
 };
 
-type LoadResult = (
-    u64,
-    PathBuf,
-    Result<(Arc<DecodedImage>, ImageBuffer), String>,
-);
+/// A decoded image and its display-sized proxy.
+struct Decoded {
+    source: Arc<DecodedImage>,
+    proxy: ImageBuffer,
+}
+type LoadResult = (u64, PathBuf, Result<Decoded, String>);
 
 enum DialogResult {
     Open(Option<PathBuf>),
@@ -47,16 +48,8 @@ enum DialogResult {
         generation: u64,
         result: Option<Result<Box<LoadedLut>, String>>,
     },
-    Export(Box<ExportRequest>),
-}
-
-/// Export settings captured when the save dialog opened; no path = cancelled.
-struct ExportRequest {
-    path: Option<PathBuf>,
-    source: Arc<DecodedImage>,
-    adjustments: BasicAdjustments,
-    format: ExportFormat,
-    resize: ExportResize,
+    /// Export settings captured when the save dialog opened; None = cancelled.
+    Export(Option<Box<ExportSpec>>),
 }
 
 /// A basic adjustment slider (neutral at 0); double-click resets it. Typed values
@@ -72,11 +65,113 @@ fn basic_slider(
             .text(label)
             .update_while_editing(false),
     );
-    let reset = crate::ui::slider::double_clicked(ui, &response) && *value != 0.0;
-    if reset {
-        *value = 0.0;
+    crate::ui::slider::changed_or_reset(ui, &response, value)
+}
+/// Start the background decoder. Requests queued during a decode are coalesced
+/// so only the newest one runs next, which bounds active work.
+fn spawn_decoder(
+    ctx: egui::Context,
+    max_edge: u32,
+) -> (mpsc::Sender<(u64, PathBuf)>, mpsc::Receiver<LoadResult>) {
+    let (load_tx, jobs) = mpsc::channel::<(u64, PathBuf)>();
+    let (results, load_rx) = mpsc::channel();
+    crate::spawn_named("image-decoder", move || {
+        while let Ok(mut job) = jobs.recv() {
+            while let Ok(newer) = jobs.try_recv() {
+                job = newer;
+            }
+            let (generation, path) = job;
+            let result = filter_io::decode(&path)
+                .map(|image| Decoded {
+                    proxy: image.buffer.proxy(max_edge),
+                    source: Arc::new(image),
+                })
+                .map_err(|e| format!("{e:#}"));
+            if results.send((generation, path, result)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (load_tx, load_rx)
+}
+/// Whether Space is held for the original view. Consuming its presses also
+/// keeps Space from clicking a focused button, such as Reset adjustments.
+fn space_held(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        i.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        i.key_down(egui::Key::Space)
+    })
+}
+/// The extension of `path`, lowercased.
+fn lowercase_extension(path: &std::path::Path) -> Option<String> {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+}
+/// Progress, cancellation and status of a running export.
+fn export_progress(ui: &mut egui::Ui, export: &ExportJob) {
+    ui.add(egui::ProgressBar::new(export.progress()).show_percentage());
+    ui.label("Rendering and encoding captured adjustments");
+    let cancelling = export.is_cancelling();
+    if ui
+        .add_enabled(!cancelling, egui::Button::new("Cancel export"))
+        .clicked()
+    {
+        export.cancel();
     }
-    response.changed() || reset
+    if cancelling {
+        ui.label("Cancelling…");
+    }
+}
+/// Canvas input for this frame: drag and scroll only while over the canvas.
+fn view_input(ctx: &egui::Context, response: &egui::Response, native_zoom: bool) -> ViewInput {
+    ViewInput {
+        native_zoom,
+        drag: response.dragged().then(|| response.drag_delta()),
+        scroll: if response.hovered() {
+            ctx.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.0
+        },
+        pointer: response.hover_pos(),
+    }
+}
+/// A centered placeholder message on the empty canvas.
+fn paint_message(ui: &egui::Ui, viewport: egui::Rect, message: &str) {
+    ui.painter().text(
+        viewport.center(),
+        egui::Align2::CENTER_CENTER,
+        message,
+        egui::FontId::proportional(22.0),
+        egui::Color32::GRAY,
+    );
+}
+/// Where the image lies on the canvas this frame, for pointer mapping.
+#[derive(Clone, Copy)]
+struct CanvasImage {
+    viewport: egui::Rect,
+    image: egui::Rect,
+    size: [u32; 2],
+}
+impl CanvasImage {
+    fn pixel(self, pointer: Option<egui::Pos2>) -> Option<[u32; 2]> {
+        source_pixel(pointer, self.viewport, self.image, self.size)
+    }
+}
+fn header(title: &str) -> egui::CollapsingHeader {
+    egui::CollapsingHeader::new(title)
+}
+fn open_header(title: &str) -> egui::CollapsingHeader {
+    header(title).default_open(true)
 }
 /// Reserve fixed-height panel space for a readout painted later in the frame.
 fn reserve(ui: &mut egui::Ui, height: f32) -> egui::Rect {
@@ -156,48 +251,12 @@ impl PhotoApp {
                 .context("Could not create the viewport renderer")?,
         );
         let lut_cache = renderer.lut_cache();
-        let regions = RegionPreview::new(
-            renderer.clone(),
-            rs.device.clone(),
-            rs.queue.clone(),
-            egui_ctx.clone(),
-        );
-        let (load_tx, jobs) = mpsc::channel::<(u64, PathBuf)>();
-        let (results, load_rx) = mpsc::channel();
-        let (dialog_tx, dialog_rx) = mpsc::channel();
-        let ctx = egui_ctx.clone();
         let max_edge = 2048.min(rs.device.limits().max_texture_dimension_2d);
-        crate::spawn_named("image-decoder", move || {
-            while let Ok(mut job) = jobs.recv() {
-                // Bounded active work: coalesce requests queued during the previous decode.
-                while let Ok(newer) = jobs.try_recv() {
-                    job = newer;
-                }
-                let (generation, path) = job;
-                let result = filter_io::decode(&path)
-                    .map(|image| {
-                        let proxy = image.buffer.proxy(max_edge);
-                        (Arc::new(image), proxy)
-                    })
-                    .map_err(|e| format!("{e:#}"));
-                if results.send((generation, path, result)).is_err() {
-                    break;
-                }
-                ctx.request_repaint();
-            }
-        });
+        let (load_tx, load_rx) = spawn_decoder(egui_ctx.clone(), max_edge);
+        let (dialog_tx, dialog_rx) = mpsc::channel();
         let mut app = Self {
             source: None,
-            preview: Preview {
-                renderer,
-                texture: None,
-                frame: None,
-                updates: FrameUpdates::new(&rs.device, &rs.queue),
-                regions,
-                proxy_scale: 1.0,
-                before_until: 0.0,
-                clipping: ClippingOverlay::default(),
-            },
+            preview: Preview::new(renderer, rs, egui_ctx),
             histogram: HistogramUi::new(&rs.device, &lut_cache),
             probe: ProbeUi::new(&rs.device, &lut_cache),
             load_tx,
@@ -318,7 +377,7 @@ impl PhotoApp {
     }
     /// Load a `.cube` LUT from `path`, or from a file dialog when `None`.
     fn load_lut(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
-        if self.dialog_open || self.loading || self.source.is_none() {
+        if !self.can_load_into_image() {
             self.lut_ui.status = "Finish the current file operation before loading a LUT.".into();
             return;
         }
@@ -347,6 +406,11 @@ impl PhotoApp {
             let _ = tx.send(DialogResult::LutLoad { generation, result });
             ctx.request_repaint();
         });
+    }
+    /// No file operation or decode is running and an image is open, so a
+    /// preset or LUT can load into the current edit.
+    fn can_load_into_image(&self) -> bool {
+        !self.dialog_open && !self.loading && self.source.is_some()
     }
     fn save_preset(&mut self, ctx: &egui::Context, preset: Preset) {
         if self.dialog_open {
@@ -409,13 +473,16 @@ impl PhotoApp {
                 .add_filter(format.label(), format.extensions())
                 .set_file_name(format!("edited.{}", format.extension()))
                 .save_file();
-            let _ = tx.send(DialogResult::Export(Box::new(ExportRequest {
-                path,
-                source,
-                adjustments,
-                format,
-                resize,
-            })));
+            let spec = path.map(|path| {
+                Box::new(ExportSpec {
+                    source,
+                    adjustments,
+                    path,
+                    format,
+                    resize,
+                })
+            });
+            let _ = tx.send(DialogResult::Export(spec));
             ctx.request_repaint();
         });
     }
@@ -448,28 +515,12 @@ impl PhotoApp {
                     None => "Preset saving cancelled".into(),
                 };
             }
-            DialogResult::Export(request) => self.start_export(*request, ctx, rs),
+            DialogResult::Export(Some(spec)) => self.start_export(*spec, ctx, rs),
+            DialogResult::Export(None) => {}
         }
     }
-    fn start_export(
-        &mut self,
-        request: ExportRequest,
-        ctx: &egui::Context,
-        rs: &egui_wgpu::RenderState,
-    ) {
-        let Some(path) = request.path else {
-            return;
-        };
-        match ExportJob::start(
-            rs.device.clone(),
-            rs.queue.clone(),
-            request.source,
-            request.adjustments,
-            path,
-            request.format,
-            request.resize,
-            ctx.clone(),
-        ) {
+    fn start_export(&mut self, spec: ExportSpec, ctx: &egui::Context, rs: &egui_wgpu::RenderState) {
+        match ExportJob::start(rs.device.clone(), rs.queue.clone(), spec, ctx.clone()) {
             Ok(job) => {
                 self.export = Some(job);
                 self.export_status.clear();
@@ -495,7 +546,7 @@ impl PhotoApp {
             }
             self.loading = false;
             match result {
-                Ok((source, proxy)) => self.finish_load(rs, &path, source, &proxy),
+                Ok(decoded) => self.finish_load(rs, &path, decoded),
                 Err(error) => self.status = format!("Could not open {}: {error}", path.display()),
             }
         }
@@ -504,10 +555,9 @@ impl PhotoApp {
         &mut self,
         rs: &egui_wgpu::RenderState,
         path: &std::path::Path,
-        source: Arc<DecodedImage>,
-        proxy: &ImageBuffer,
+        Decoded { source, proxy }: Decoded,
     ) {
-        if let Err(error) = self.preview.replace_source(rs, &source.buffer, proxy) {
+        if let Err(error) = self.preview.replace_source(rs, &source.buffer, &proxy) {
             self.status = format!("Could not open {}: {error:#}", path.display());
             return;
         }
@@ -535,57 +585,48 @@ impl PhotoApp {
         self.view = ViewState::default();
         self.eyedropper.reset();
     }
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        self.handle_dropped_file(ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.dialog(ctx);
+        }
+        // Holding Space shows the original.
+        let keys_free = !ctx.text_edit_focused();
+        self.compare.held = keys_free && self.source.is_some() && space_held(ctx);
+        if keys_free {
+            self.handle_edit_keys(ctx);
+        }
+    }
     /// Dropped presets and `.cube` LUTs load; any other dropped file opens as an
     /// image.
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if let Some(path) = ctx.input(|i| {
+    fn handle_dropped_file(&mut self, ctx: &egui::Context) {
+        let Some(path) = ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
                 .map(|f| f.path().to_path_buf())
                 .next()
-        }) {
-            let extension = path
-                .extension()
-                .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
-            match extension.as_deref() {
-                Some("json") => self.load_preset(ctx, Some(path)),
-                Some("cube") => self.load_lut(ctx, Some(path)),
-                _ => self.open(path),
-            }
+        }) else {
+            return;
+        };
+        match lowercase_extension(&path).as_deref() {
+            Some("json") => self.load_preset(ctx, Some(path)),
+            Some("cube") => self.load_lut(ctx, Some(path)),
+            _ => self.open(path),
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
-            self.dialog(ctx);
+    }
+    /// Eyedropper, clipping overlay, undo and redo keys, used while no text
+    /// field has focus.
+    fn handle_edit_keys(&mut self, ctx: &egui::Context) {
+        self.eyedropper.handle_keys(ctx, self.source.is_some());
+        if crate::keys::consume_initial_press(ctx, clipping::TOGGLE_KEY) {
+            self.clipping.toggle_all();
         }
-        // Holding Space shows the original. Consuming its presses also keeps
-        // Space from clicking a focused button, such as Reset adjustments.
-        let keys_free = !ctx.text_edit_focused();
-        self.compare.held = keys_free
-            && self.source.is_some()
-            && ctx.input_mut(|i| {
-                i.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Space,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                });
-                i.key_down(egui::Key::Space)
-            });
-        if keys_free {
-            self.eyedropper.handle_keys(ctx, self.source.is_some());
-            if crate::keys::consume_initial_press(ctx, clipping::TOGGLE_KEY) {
-                self.clipping.toggle_all();
-            }
-            // Text fields keep their own undo; match Shift+Z before plain Z.
-            if ctx.input_mut(|i| i.consume_shortcut(&REDO) || i.consume_shortcut(&REDO_ALT)) {
-                self.step_history(true);
-            } else if ctx.input_mut(|i| i.consume_shortcut(&UNDO)) {
-                self.step_history(false);
-            }
+        // Text fields keep their own undo; match Shift+Z before plain Z.
+        if ctx.input_mut(|i| i.consume_shortcut(&REDO) || i.consume_shortcut(&REDO_ALT)) {
+            self.step_history(true);
+        } else if ctx.input_mut(|i| i.consume_shortcut(&UNDO)) {
+            self.step_history(false);
         }
     }
     /// Returns whether 100% was clicked; the canvas applies it after layout.
@@ -671,19 +712,29 @@ impl PhotoApp {
         // Edit sections follow the processing order: white balance and channel
         // mixer, tone, tone curve, color (HSL, vibrance/saturation, grading),
         // LUT, then vignette. Basic stays first as the most used section.
-        self.adjustment_controls(ui);
+        self.edit_section(ui, open_header("Basic adjustments"), Self::basic_controls);
         ui.separator();
-        self.channel_controls(ui);
+        self.edit_section(ui, header("Channel mixer"), |app, ui| {
+            app.channel_ui.show(ui, &mut app.edit.color.scalars)
+        });
         ui.separator();
-        self.curve_controls(ui);
+        self.edit_section(ui, open_header("Tone curve"), |app, ui| {
+            app.curve_ui.show(ui, &mut app.edit.curves)
+        });
         ui.separator();
-        self.mixer_controls(ui);
+        self.edit_section(ui, header("Color mixer (HSL)"), |app, ui| {
+            app.mixer_ui.show(ui, &mut app.edit.color)
+        });
         ui.separator();
-        self.grading_controls(ui);
+        self.edit_section(ui, header("Color grading"), |app, ui| {
+            app.grading_ui.show(ui, &mut app.edit.color)
+        });
         ui.separator();
         self.lut_controls(ui, ctx);
         ui.separator();
-        self.vignette_controls(ui);
+        self.edit_section(ui, header("Vignette"), |app, ui| {
+            crate::ui::vignette_ui::show(ui, &mut app.edit.finishing)
+        });
         ui.separator();
         self.preset_controls(ui, ctx);
         ui.separator();
@@ -706,88 +757,70 @@ impl PhotoApp {
         self.histogram.show(ui, histogram_rect);
         probe_panel
     }
-    fn adjustment_controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        egui::CollapsingHeader::new("Basic adjustments")
-            .default_open(true)
+    /// Show a collapsible section whose body is enabled once an image is open.
+    /// Returns the body's result, or the default while collapsed.
+    fn section<T: Default>(
+        &mut self,
+        ui: &mut egui::Ui,
+        header: egui::CollapsingHeader,
+        body: impl FnOnce(&mut Self, &mut egui::Ui) -> T,
+    ) -> T {
+        let enabled = self.source.is_some();
+        header
             .show(ui, |ui| {
-                ui.add_enabled_ui(self.source.is_some(), |ui| {
-                    changed |= basic_slider(
-                        ui,
-                        &mut self.edit.calibration.exposure,
-                        -5.0..=5.0,
-                        "Exposure EV",
-                    );
-                    self.eyedropper.show(ui);
-                    for (label, value) in [
-                        ("Temperature", &mut self.edit.calibration.temperature),
-                        ("Tint", &mut self.edit.calibration.tint),
-                        ("Brightness", &mut self.edit.tone.brightness),
-                        ("Contrast", &mut self.edit.tone.contrast),
-                        ("Highlights", &mut self.edit.tone.highlights),
-                        ("Shadows", &mut self.edit.tone.shadows),
-                        ("Whites", &mut self.edit.tone.whites),
-                        ("Blacks", &mut self.edit.tone.blacks),
-                        ("Vibrance", &mut self.edit.color.scalars.vibrance),
-                        ("Saturation", &mut self.edit.color.scalars.saturation),
-                    ] {
-                        changed |= basic_slider(ui, value, -1.0..=1.0, label);
-                    }
-                    // Like every section's Reset, disabled while already neutral.
-                    let neutral = self.edit.basic_is_neutral();
-                    if ui
-                        .add_enabled(!neutral, egui::Button::new("Reset adjustments"))
-                        .clicked()
-                    {
-                        self.edit.reset_basic();
-                        changed = true;
-                    }
-                })
-            });
-        if changed {
+                ui.add_enabled_ui(enabled, |ui| body(self, ui)).inner
+            })
+            .body_returned
+            .unwrap_or_default()
+    }
+    /// A [`Self::section`] whose body reports whether it changed the edit.
+    fn edit_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        header: egui::CollapsingHeader,
+        body: impl FnOnce(&mut Self, &mut egui::Ui) -> bool,
+    ) {
+        if self.section(ui, header, body) {
             self.edit_changed();
         }
     }
-    fn mixer_controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        egui::CollapsingHeader::new("Color mixer (HSL)").show(ui, |ui| {
-            ui.add_enabled_ui(self.source.is_some(), |ui| {
-                changed = self.mixer_ui.show(ui, &mut self.edit.color);
-            });
-        });
-        if changed {
-            self.edit_changed();
+    fn basic_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = basic_slider(
+            ui,
+            &mut self.edit.calibration.exposure,
+            -5.0..=5.0,
+            "Exposure EV",
+        );
+        self.eyedropper.show(ui);
+        for (label, value) in [
+            ("Temperature", &mut self.edit.calibration.temperature),
+            ("Tint", &mut self.edit.calibration.tint),
+            ("Brightness", &mut self.edit.tone.brightness),
+            ("Contrast", &mut self.edit.tone.contrast),
+            ("Highlights", &mut self.edit.tone.highlights),
+            ("Shadows", &mut self.edit.tone.shadows),
+            ("Whites", &mut self.edit.tone.whites),
+            ("Blacks", &mut self.edit.tone.blacks),
+            ("Vibrance", &mut self.edit.color.scalars.vibrance),
+            ("Saturation", &mut self.edit.color.scalars.saturation),
+        ] {
+            changed |= basic_slider(ui, value, -1.0..=1.0, label);
         }
-    }
-    fn grading_controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        egui::CollapsingHeader::new("Color grading").show(ui, |ui| {
-            ui.add_enabled_ui(self.source.is_some(), |ui| {
-                changed = self.grading_ui.show(ui, &mut self.edit.color);
-            });
-        });
-        if changed {
-            self.edit_changed();
+        // Like every section's Reset, disabled while already neutral.
+        let neutral = self.edit.basic_is_neutral();
+        if ui
+            .add_enabled(!neutral, egui::Button::new("Reset adjustments"))
+            .clicked()
+        {
+            self.edit.reset_basic();
+            changed = true;
         }
-    }
-    fn channel_controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        egui::CollapsingHeader::new("Channel mixer").show(ui, |ui| {
-            ui.add_enabled_ui(self.source.is_some(), |ui| {
-                changed = self.channel_ui.show(ui, &mut self.edit.color.scalars);
-            });
-        });
-        if changed {
-            self.edit_changed();
-        }
+        changed
     }
     fn lut_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let can_load = !self.dialog_open && !self.loading;
-        let mut actions = LutActions::default();
-        egui::CollapsingHeader::new("Look (LUT)").show(ui, |ui| {
-            ui.add_enabled_ui(self.source.is_some(), |ui| {
-                actions = self.lut_ui.show(ui, &mut self.edit.finishing, can_load);
-            });
+        let actions: LutActions = self.section(ui, header("Look (LUT)"), |app, ui| {
+            app.lut_ui.show(ui, &mut app.edit.finishing, can_load)
         });
         // Apply a change first so a same-frame Load starts from the refreshed snapshot.
         if actions.changed {
@@ -797,30 +830,6 @@ impl PhotoApp {
             self.load_lut(ctx, None);
         }
     }
-    fn vignette_controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        egui::CollapsingHeader::new("Vignette").show(ui, |ui| {
-            ui.add_enabled_ui(self.source.is_some(), |ui| {
-                changed = crate::ui::vignette_ui::show(ui, &mut self.edit.finishing);
-            });
-        });
-        if changed {
-            self.edit_changed();
-        }
-    }
-    fn curve_controls(&mut self, ui: &mut egui::Ui) {
-        let mut changed = false;
-        egui::CollapsingHeader::new("Tone curve")
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.add_enabled_ui(self.source.is_some(), |ui| {
-                    changed = self.curve_ui.show(ui, &mut self.edit.curves);
-                });
-            });
-        if changed {
-            self.edit_changed();
-        }
-    }
     /// Refresh the renderer snapshot after an in-place edit and mark it for
     /// the next undo step.
     fn edit_changed(&mut self) {
@@ -828,8 +837,10 @@ impl PhotoApp {
         self.edit_dirty = true;
     }
     fn preset_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let enabled = self.source.is_some() && !self.loading && !self.dialog_open;
-        match self.presets.show(ui, &self.edit, enabled) {
+        match self
+            .presets
+            .show(ui, &self.edit, self.can_load_into_image())
+        {
             Some(PresetAction::Load) => self.load_preset(ctx, None),
             Some(PresetAction::Save(preset)) => self.save_preset(ctx, *preset),
             Some(PresetAction::Apply(edit)) => {
@@ -839,29 +850,19 @@ impl PhotoApp {
             None => {}
         }
     }
+    fn can_export(&self) -> bool {
+        let idle = !self.dialog_open && self.export.is_none();
+        idle && self.source.is_some() && self.adjustments.is_ok()
+    }
     fn export_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let can_export = self.source.is_some()
-            && self.adjustments.is_ok()
-            && !self.dialog_open
-            && self.export.is_none();
         if ui
-            .add_enabled(can_export, egui::Button::new("Export…"))
+            .add_enabled(self.can_export(), egui::Button::new("Export…"))
             .clicked()
         {
             self.export_dialog(ctx);
         }
         if let Some(export) = &self.export {
-            ui.add(egui::ProgressBar::new(export.progress()).show_percentage());
-            ui.label("Rendering and encoding captured adjustments");
-            if ui
-                .add_enabled(!export.is_cancelling(), egui::Button::new("Cancel export"))
-                .clicked()
-            {
-                export.cancel();
-            }
-            if export.is_cancelling() {
-                ui.label("Cancelling…");
-            }
+            export_progress(ui, export);
         }
         if let Err(error) = &self.adjustments {
             ui.colored_label(
@@ -874,13 +875,7 @@ impl PhotoApp {
         }
     }
     /// Paints the image and returns the source pixel under the pointer.
-    fn canvas(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        device: &wgpu::Device,
-        native_zoom: bool,
-    ) -> Option<[u32; 2]> {
+    fn canvas(&mut self, ui: &mut egui::Ui, native_zoom: bool) -> Option<[u32; 2]> {
         let (viewport, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         ui.painter()
@@ -890,65 +885,52 @@ impl PhotoApp {
             &self.adjustments,
             self.preview.texture.is_some(),
         ) else {
-            ui.painter().text(
-                viewport.center(),
-                egui::Align2::CENTER_CENTER,
-                if self.source.is_some() {
-                    "Adjustments cannot be previewed"
-                } else {
-                    "Drop an image here"
-                },
-                egui::FontId::proportional(22.0),
-                egui::Color32::GRAY,
-            );
+            let message = if self.source.is_some() {
+                "Adjustments cannot be previewed"
+            } else {
+                "Drop an image here"
+            };
+            paint_message(ui, viewport, message);
             return None;
         };
         // Registered above the canvas, so dragging the divider does not pan.
         self.compare.interact(ui, viewport);
         let size = [source.buffer.width(), source.buffer.height()];
-        let input = ViewInput {
-            native_zoom,
-            drag: response.dragged().then(|| response.drag_delta()),
-            scroll: if response.hovered() {
-                ctx.input(|i| i.smooth_scroll_delta.y)
-            } else {
-                0.0
-            },
-            pointer: response.hover_pos(),
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let canvas = Canvas {
+            viewport,
+            pixels_per_point,
         };
         let placement = self.view.place(
-            viewport,
+            canvas,
             egui::vec2(size[0] as f32, size[1] as f32),
-            ctx.pixels_per_point(),
-            input,
+            view_input(ui.ctx(), &response, native_zoom),
         )?;
-        self.preview.before_until = self.compare.before_until(viewport, ctx.pixels_per_point());
+        self.preview.before_until = self.compare.before_until(viewport, pixels_per_point);
         self.preview.clipping = self.clipping;
-        self.preview
-            .paint(ui, device, viewport, placement, source, adjustments);
+        self.preview.paint(ui, placement, source, adjustments);
         self.compare.paint(ui, viewport);
-        self.eyedropper_canvas(ui, &response, viewport, placement.image, size);
-        source_pixel(response.hover_pos(), viewport, placement.image, size)
+        let canvas = CanvasImage {
+            viewport,
+            image: placement.image,
+            size,
+        };
+        self.eyedropper_canvas(ui, &response, canvas);
+        canvas.pixel(response.hover_pos())
     }
     /// While picking: show the hint and let a click (not a drag, which pans) on
     /// an image pixel set the white balance. The divider and the Space hold
     /// take precedence over the image.
-    fn eyedropper_canvas(
-        &mut self,
-        ui: &egui::Ui,
-        response: &egui::Response,
-        viewport: egui::Rect,
-        image: egui::Rect,
-        size: [u32; 2],
-    ) {
+    fn eyedropper_canvas(&mut self, ui: &egui::Ui, response: &egui::Response, canvas: CanvasImage) {
         if !self.eyedropper.active {
             return;
         }
         let scale = ui.ctx().pixels_per_point();
+        let viewport = canvas.viewport;
         let target = |pointer: Option<egui::Pos2>| {
-            pointer
-                .filter(|p| !self.compare.held && !self.compare.grabs(viewport, scale, *p))
-                .and_then(|p| source_pixel(Some(p), viewport, image, size))
+            canvas.pixel(
+                pointer.filter(|p| !self.compare.held && !self.compare.grabs(viewport, scale, *p)),
+            )
         };
         let hovered = target(response.hover_pos()).is_some();
         let clicked = response
@@ -1013,7 +995,7 @@ impl PhotoApp {
             })
             .inner;
         let probe_coordinate = egui::CentralPanel::default()
-            .show(ui, |ui| self.canvas(ui, &ctx, &rs.device, native_zoom))
+            .show(ui, |ui| self.canvas(ui, native_zoom))
             .inner;
         self.probe.refresh(
             &rs.device,

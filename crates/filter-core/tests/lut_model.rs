@@ -3,7 +3,7 @@ use common::*;
 use filter_core::{
     cpu_eval::BasicAdjustments,
     edit::*,
-    lut::{CubeLut, LutSlot},
+    lut::{CubeLut, LutHeader, LutSlot},
     preset::*,
 };
 use serde_json::{Value, json};
@@ -61,10 +61,11 @@ fn decode_fixtures_restore_known_lattices() {
 fn identity_with_title(n: usize, title: &str) -> CubeLut {
     let id = identity(n);
     CubeLut::new(
-        n,
-        title,
-        id.domain_min(),
-        id.domain_max(),
+        LutHeader {
+            size: n,
+            title,
+            domain: id.domain(),
+        },
         id.texels().to_vec(),
     )
     .unwrap()

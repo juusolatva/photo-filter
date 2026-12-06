@@ -66,16 +66,17 @@ pub fn neighborhood_average(image: &ImageBuffer, center: [u32; 2]) -> Result<[f3
     }
     let range = |c: u32, size: u32| c.saturating_sub(RADIUS)..=(c + RADIUS).min(size - 1);
     let (mut sum, mut weight, mut nonfinite) = ([0.0_f64; 3], 0.0_f64, false);
-    for y in range(center[1], height) {
-        for x in range(center[0], width) {
-            let p = image.pixels()[y as usize * width as usize + x as usize].map(|v| v.to_f32());
-            if !p.iter().all(|v| v.is_finite()) {
-                nonfinite = true;
-            } else if p[3] > 0.0 {
-                let alpha = f64::from(p[3]);
-                (0..3).for_each(|c| sum[c] += f64::from(p[c]) * alpha);
-                weight += alpha;
-            }
+    let neighborhood = range(center[1], height).flat_map(|y| {
+        range(center[0], width).map(move |x| y as usize * width as usize + x as usize)
+    });
+    for index in neighborhood {
+        let p = image.pixels()[index].map(|v| v.to_f32());
+        if !p.iter().all(|v| v.is_finite()) {
+            nonfinite = true;
+        } else if p[3] > 0.0 {
+            let alpha = f64::from(p[3]);
+            (0..3).for_each(|c| sum[c] += f64::from(p[c]) * alpha);
+            weight += alpha;
         }
     }
     if weight > 0.0 {

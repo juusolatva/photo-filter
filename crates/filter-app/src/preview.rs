@@ -2,7 +2,7 @@ use crate::ui::clipping::ClippingOverlay;
 use crate::view::Placement;
 use eframe::egui;
 use filter_core::{ImageBuffer, cpu_eval::BasicAdjustments};
-use filter_gpu::{FrameUpdates, SourceTexture, Tile, ViewportFrame, ViewportRenderer};
+use filter_gpu::{FrameDraw, FrameUpdates, SourceTexture, Tile, ViewportFrame, ViewportRenderer};
 use filter_io::DecodedImage;
 use std::sync::{Arc, mpsc};
 
@@ -110,6 +110,8 @@ type TileResult = (u64, Tile, Result<SourceTexture, String>);
 /// the current adjustment snapshot, so slider/preset changes cannot show stale edits.
 /// A single background upload bounds CPU work, staging memory and queued requests.
 pub struct RegionPreview {
+    renderer: Arc<ViewportRenderer>,
+    device: wgpu::Device,
     requests: mpsc::SyncSender<Request>,
     results: mpsc::Receiver<TileResult>,
     cache: Vec<CachedTile>,
@@ -125,6 +127,7 @@ pub struct RegionPreview {
 /// Viewport rendering state for the current proxy and full-resolution tiles.
 pub(crate) struct Preview {
     pub(crate) renderer: Arc<ViewportRenderer>,
+    device: wgpu::Device,
     pub(crate) texture: Option<SourceTexture>,
     pub(crate) frame: Option<ViewportFrame>,
     pub(crate) updates: FrameUpdates,
@@ -136,6 +139,30 @@ pub(crate) struct Preview {
     pub(crate) clipping: ClippingOverlay,
 }
 impl Preview {
+    /// An empty preview drawing with `renderer` on the app's device.
+    pub(crate) fn new(
+        renderer: Arc<ViewportRenderer>,
+        rs: &egui_wgpu::RenderState,
+        ctx: &egui::Context,
+    ) -> Self {
+        let regions = RegionPreview::new(
+            renderer.clone(),
+            rs.device.clone(),
+            rs.queue.clone(),
+            ctx.clone(),
+        );
+        Self {
+            renderer,
+            device: rs.device.clone(),
+            texture: None,
+            frame: None,
+            updates: FrameUpdates::new(&rs.device, &rs.queue),
+            regions,
+            proxy_scale: 1.0,
+            before_until: 0.0,
+            clipping: ClippingOverlay::default(),
+        }
+    }
     /// Upload a new proxy and drop every frame/tile tied to the old image. A
     /// failed upload leaves the previous image in place.
     pub(crate) fn replace_source(
@@ -160,13 +187,12 @@ impl Preview {
     pub(crate) fn paint(
         &mut self,
         ui: &egui::Ui,
-        device: &wgpu::Device,
-        viewport: egui::Rect,
         placement: Placement,
         source: &Arc<DecodedImage>,
         adjustments: &BasicAdjustments,
     ) {
         let Placement {
+            viewport,
             image,
             visible,
             physical_scale,
@@ -177,32 +203,22 @@ impl Preview {
         if !visible.is_positive() {
             return;
         }
-        let dims = egui::vec2(source.buffer.width() as f32, source.buffer.height() as f32);
         let origin = (visible.min - image.min) / image.size();
         let extent = visible.size() / image.size();
-        let uv = [origin.x, origin.y, extent.x, extent.y];
-        let frame = self.frame.get_or_insert_with(|| {
-            self.renderer
-                .frame_region_adjusted(device, texture, adjustments, uv)
-        });
-        self.renderer.update_frame(
-            &mut self.updates,
-            frame,
-            adjustments,
-            uv,
-            [0.0, 0.0, 1.0, 1.0],
-        );
+        let draw = FrameDraw::filling(adjustments, [origin.x, origin.y, extent.x, extent.y]);
+        let frame = self
+            .frame
+            .get_or_insert_with(|| self.renderer.frame(&self.device, texture, draw));
+        self.renderer.update_frame(&mut self.updates, frame, draw);
         let mut frames = vec![frame.clone()];
         if needs_regions(self.proxy_scale, physical_scale) {
+            let dims = egui::vec2(source.buffer.width() as f32, source.buffer.height() as f32);
+            let visible_source =
+                egui::Rect::from_min_size((origin * dims).to_pos2(), extent * dims);
             frames.extend(self.regions.frames(
-                &self.renderer,
-                device,
                 &mut self.updates,
                 source,
-                egui::Rect::from_min_size(
-                    egui::pos2(origin.x * dims.x, origin.y * dims.y),
-                    egui::vec2(extent.x * dims.x, extent.y * dims.y),
-                ),
+                visible_source,
                 adjustments,
             ));
         }
@@ -243,7 +259,9 @@ impl RegionPreview {
         let edge = TILE_EDGE.min(device.limits().max_texture_dimension_2d.saturating_sub(2));
         let (requests, jobs) = mpsc::sync_channel::<Request>(1);
         let (results_tx, results) = mpsc::sync_channel(1);
+        let worker = (renderer.clone(), device.clone());
         crate::spawn_named("region-upload", move || {
+            let (renderer, device) = worker;
             while let Ok(job) = jobs.recv() {
                 let result = renderer
                     .upload_region(&device, &queue, &job.source.buffer, job.border)
@@ -258,6 +276,8 @@ impl RegionPreview {
             }
         });
         Self {
+            renderer,
+            device,
             requests,
             results,
             cache: Vec::new(),
@@ -279,110 +299,153 @@ impl RegionPreview {
         // Keep the outstanding request accounted for until its result arrives.
     }
 
+    /// Frames for the cached full-resolution tiles of the `visible` source
+    /// region, in source pixels. Requests the next missing tile, if any.
     pub fn frames(
         &mut self,
-        renderer: &ViewportRenderer,
-        device: &wgpu::Device,
         updates: &mut FrameUpdates,
         source: &Arc<DecodedImage>,
         visible: egui::Rect,
         adjustments: &BasicAdjustments,
     ) -> Vec<ViewportFrame> {
         self.clock += 1;
-        loop {
-            let (generation, tile, result) = match self.results.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending = false;
-                    self.worker_available = false;
-                    self.error = Some("Full-resolution preview worker unavailable".into());
-                    break;
-                }
-            };
-            self.pending = false;
-            if generation != self.generation {
-                continue;
-            }
-            match result {
-                Ok(texture) => {
-                    if self.cache.len() == CACHE_TILES {
-                        let oldest = self
-                            .cache
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, t)| t.used)
-                            .unwrap()
-                            .0;
-                        self.cache.swap_remove(oldest);
-                    }
-                    self.cache.push(CachedTile {
-                        tile,
-                        texture,
-                        frame: None,
-                        used: self.clock,
-                    });
-                }
-                Err(error) => {
-                    self.failed.push(tile);
-                    self.error = Some(format!("Full-resolution tile unavailable: {error}"));
-                }
-            }
-        }
-        let width = source.buffer.width();
-        let height = source.buffer.height();
-        let wanted = visible_tiles(width, height, visible, self.edge);
-        let mut frames = Vec::new();
-        for tile in &wanted {
-            if let Some(cached) = self.cache.iter_mut().find(|c| c.tile == *tile) {
-                cached.used = self.clock;
-                let border = with_border(*tile, width, height);
-                let uv = [
-                    (tile.x - border.x) as f32 / border.width as f32,
-                    (tile.y - border.y) as f32 / border.height as f32,
-                    tile.width as f32 / border.width as f32,
-                    tile.height as f32 / border.height as f32,
-                ];
-                let rect = [
-                    (tile.x as f32 - visible.min.x) / visible.width(),
-                    (tile.y as f32 - visible.min.y) / visible.height(),
-                    tile.width as f32 / visible.width(),
-                    tile.height as f32 / visible.height(),
-                ];
-                let frame = cached.frame.get_or_insert_with(|| {
-                    renderer.frame_region_placed(device, &cached.texture, adjustments, uv, rect)
-                });
-                renderer.update_frame(updates, frame, adjustments, uv, rect);
-                frames.push(frame.clone());
-            }
-        }
-        if !self.pending
-            && self.worker_available
-            && let Some(tile) = wanted
-                .iter()
-                .find(|t| !self.failed.contains(t) && !self.cache.iter().any(|c| c.tile == **t))
-        {
-            let request = Request {
-                generation: self.generation,
-                source: source.clone(),
-                tile: *tile,
-                border: with_border(*tile, width, height),
-            };
-            match self.requests.try_send(request) {
-                Ok(()) => self.pending = true,
-                // A full queue already contains work whose result will wake us.
-                Err(mpsc::TrySendError::Full(_)) => self.pending = true,
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.worker_available = false;
-                    self.error = Some("Full-resolution preview worker unavailable".into());
-                }
-            }
+        self.receive();
+        let size = [source.buffer.width(), source.buffer.height()];
+        let wanted = visible_tiles(size[0], size[1], visible, self.edge);
+        let frames = wanted
+            .iter()
+            .filter_map(|&tile| {
+                let draw = tile_draw(tile, size, visible, adjustments);
+                self.cached_frame(updates, tile, draw)
+            })
+            .collect();
+        if let Some(tile) = self.next_missing(&wanted) {
+            self.request(source, tile, size);
         }
         frames
     }
 
+    /// Apply finished uploads; results for an older source are dropped.
+    fn receive(&mut self) {
+        loop {
+            match self.results.try_recv() {
+                Ok((generation, tile, result)) => {
+                    self.pending = false;
+                    if generation == self.generation {
+                        self.accept(tile, result);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = false;
+                    self.worker_lost();
+                    break;
+                }
+            }
+        }
+    }
+
+    fn accept(&mut self, tile: Tile, result: Result<SourceTexture, String>) {
+        match result {
+            Ok(texture) => self.insert(tile, texture),
+            Err(error) => {
+                self.failed.push(tile);
+                self.error = Some(format!("Full-resolution tile unavailable: {error}"));
+            }
+        }
+    }
+
+    /// Cache an uploaded tile, evicting the least recently used one when full.
+    fn insert(&mut self, tile: Tile, texture: SourceTexture) {
+        if self.cache.len() == CACHE_TILES
+            && let Some((oldest, _)) = self.cache.iter().enumerate().min_by_key(|(_, t)| t.used)
+        {
+            self.cache.swap_remove(oldest);
+        }
+        self.cache.push(CachedTile {
+            tile,
+            texture,
+            frame: None,
+            used: self.clock,
+        });
+    }
+
+    fn worker_lost(&mut self) {
+        self.worker_available = false;
+        self.error = Some("Full-resolution preview worker unavailable".into());
+    }
+
+    /// The updated frame of a cached `tile`, marked as used this frame.
+    fn cached_frame(
+        &mut self,
+        updates: &mut FrameUpdates,
+        tile: Tile,
+        draw: FrameDraw<'_>,
+    ) -> Option<ViewportFrame> {
+        let cached = self.cache.iter_mut().find(|c| c.tile == tile)?;
+        cached.used = self.clock;
+        let frame = cached
+            .frame
+            .get_or_insert_with(|| self.renderer.frame(&self.device, &cached.texture, draw));
+        self.renderer.update_frame(updates, frame, draw);
+        Some(frame.clone())
+    }
+
+    /// The first wanted tile that is neither cached nor failed, unless the
+    /// worker is busy or gone.
+    fn next_missing(&self, wanted: &[Tile]) -> Option<Tile> {
+        if self.pending || !self.worker_available {
+            return None;
+        }
+        wanted
+            .iter()
+            .find(|t| !self.failed.contains(t) && !self.cache.iter().any(|c| c.tile == **t))
+            .copied()
+    }
+
+    fn request(&mut self, source: &Arc<DecodedImage>, tile: Tile, size: [u32; 2]) {
+        let request = Request {
+            generation: self.generation,
+            source: source.clone(),
+            tile,
+            border: with_border(tile, size[0], size[1]),
+        };
+        match self.requests.try_send(request) {
+            Ok(()) => self.pending = true,
+            // A full queue already contains work whose result will wake us.
+            Err(mpsc::TrySendError::Full(_)) => self.pending = true,
+            Err(mpsc::TrySendError::Disconnected(_)) => self.worker_lost(),
+        }
+    }
+
     pub fn can_retry(&self) -> bool {
         self.worker_available && !self.failed.is_empty()
+    }
+}
+
+/// Draw `tile` from its bordered texture into its part of the `visible`
+/// source region of a `size` image.
+fn tile_draw(
+    tile: Tile,
+    size: [u32; 2],
+    visible: egui::Rect,
+    adjustments: &BasicAdjustments,
+) -> FrameDraw<'_> {
+    let border = with_border(tile, size[0], size[1]);
+    FrameDraw {
+        adjustments,
+        uv: [
+            (tile.x - border.x) as f32 / border.width as f32,
+            (tile.y - border.y) as f32 / border.height as f32,
+            tile.width as f32 / border.width as f32,
+            tile.height as f32 / border.height as f32,
+        ],
+        rect: [
+            (tile.x as f32 - visible.min.x) / visible.width(),
+            (tile.y as f32 - visible.min.y) / visible.height(),
+            tile.width as f32 / visible.width(),
+            tile.height as f32 / visible.height(),
+        ],
     }
 }
 

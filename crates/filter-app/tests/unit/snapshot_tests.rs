@@ -1,7 +1,7 @@
 use super::*;
 use filter_core::{
     edit::EditState,
-    lut::{CubeLut, LutSlot},
+    lut::{CubeLut, LutHeader, LutSlot},
 };
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ fn lut(offset: f32) -> Arc<CubeLut> {
     let texels = (0..3 * 8)
         .map(|i| half::f16::from_f32(offset + (i % 2) as f32 * 0.5).to_bits())
         .collect();
-    Arc::new(CubeLut::new(2, "test", [0.0; 3], [1.0; 3], texels).unwrap())
+    Arc::new(CubeLut::new(LutHeader::unit(2, "test"), texels).unwrap())
 }
 fn adjustments(lut: &Arc<CubeLut>, strength: f32) -> BasicAdjustments {
     let mut edit = EditState::default();

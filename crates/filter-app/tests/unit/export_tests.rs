@@ -1,6 +1,6 @@
 use super::{
-    AtomicBool, AtomicU64, BasicAdjustments, ExportFormat, ExportResize, Ordering, TilePlan,
-    export_image,
+    AtomicBool, AtomicU64, BasicAdjustments, ExportFormat, ExportResize, ExportWork, Ordering,
+    Progress, TilePlan, export_image,
 };
 use filter_io::{
     BitDepth, CancelWriter, JpegOptions, PngOptions, ResizeBands, TiffOptions, WebPOptions,

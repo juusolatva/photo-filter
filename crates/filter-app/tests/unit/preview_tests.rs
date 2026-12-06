@@ -4,7 +4,7 @@ use super::{
     pixel_aligned, visible_tiles, with_border,
 };
 use filter_core::ImageBuffer;
-use filter_gpu::SourceTexture;
+use filter_gpu::{FrameDraw, SourceTexture};
 use half::f16;
 use std::time::{Duration, Instant};
 
@@ -49,22 +49,23 @@ fn visible_tiles_cover_fractional_regions_and_clip_image_edges() {
     let visible = rect(510.5, 511.25, 521.0, 100.0);
     let tiles = visible_tiles(1031, 601, visible, TILE_EDGE);
     assert_eq!(tiles.len(), 6);
-    for y in 511..601 {
-        for x in 510..1031 {
-            assert_eq!(
-                tiles
-                    .iter()
-                    .filter(|t| x >= t.x && x < t.x + t.width && y >= t.y && y < t.y + t.height)
-                    .count(),
-                1
-            );
-        }
+    let covers = |t: &Tile, x: u32, y: u32| {
+        (t.x..t.x + t.width).contains(&x) && (t.y..t.y + t.height).contains(&y)
+    };
+    for (x, y) in (511..601).flat_map(|y| (510..1031).map(move |x| (x, y))) {
+        let count = tiles.iter().filter(|t| covers(t, x, y)).count();
+        assert_eq!(count, 1, "({x}, {y})");
     }
     for tile in tiles {
         let border = with_border(tile, 1031, 601);
-        assert!(border.x <= tile.x && border.y <= tile.y);
-        assert!(border.x + border.width <= 1031 && border.y + border.height <= 601);
-        assert!(border.width <= TILE_EDGE + 2 && border.height <= TILE_EDGE + 2);
+        assert!(border.x <= tile.x, "{border:?}");
+        assert!(border.y <= tile.y, "{border:?}");
+        assert!(border.x + border.width <= 1031, "{border:?}");
+        assert!(border.y + border.height <= 601, "{border:?}");
+        assert!(
+            border.width.max(border.height) <= TILE_EDGE + 2,
+            "{border:?}"
+        );
     }
     assert!(visible_tiles(10, 10, rect(11.0, 0.0, 2.0, 2.0), 512).is_empty());
     assert!(visible_tiles(10, 10, rect(0.0, 0.0, 0.0, 2.0), 512).is_empty());
@@ -119,244 +120,82 @@ fn source(width: u32, height: u32, reverse: bool) -> Arc<DecodedImage> {
     })
 }
 
+/// What a frame shows: the `visible` source pixels of `image`, with `settings`.
+#[derive(Clone, Copy)]
+struct Scene<'a> {
+    image: &'a Arc<DecodedImage>,
+    visible: egui::Rect,
+    settings: &'a BasicAdjustments,
+}
+fn scene<'a>(
+    image: &'a Arc<DecodedImage>,
+    visible: egui::Rect,
+    settings: &'a BasicAdjustments,
+) -> Scene<'a> {
+    Scene {
+        image,
+        visible,
+        settings,
+    }
+}
+
+/// Poll the region worker until `scene` is fully refined.
 fn refined(
     regions: &mut RegionPreview,
-    renderer: &ViewportRenderer,
-    device: &wgpu::Device,
     updates: &mut FrameUpdates,
-    source: &Arc<DecodedImage>,
-    visible: egui::Rect,
-    settings: &BasicAdjustments,
+    scene: Scene<'_>,
 ) -> Vec<ViewportFrame> {
+    let Scene {
+        image,
+        visible,
+        settings,
+    } = scene;
+    let (width, height) = (image.buffer.width(), image.buffer.height());
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let frames = regions.frames(renderer, device, updates, source, visible, settings);
+        let frames = regions.frames(updates, image, visible, settings);
         updates.flush();
         assert!(regions.error.is_none(), "{:?}", regions.error);
         if !regions.pending {
-            assert_eq!(
-                frames.len(),
-                visible_tiles(
-                    source.buffer.width(),
-                    source.buffer.height(),
-                    visible,
-                    regions.edge
-                )
-                .len()
-            );
+            let tiles = visible_tiles(width, height, visible, regions.edge);
+            assert_eq!(frames.len(), tiles.len());
             return frames;
         }
         assert!(Instant::now() < deadline, "region worker timed out");
-        device.poll(wgpu::PollType::Poll).unwrap();
+        regions.device.poll(wgpu::PollType::Poll).unwrap();
         std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-fn render(
-    renderer: &ViewportRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    format: wgpu::TextureFormat,
+/// A `size` viewport placed at `origin` in its render target.
+#[derive(Clone, Copy)]
+struct Viewport {
     size: (u32, u32),
     origin: (u32, u32),
-    frames: &[ViewportFrame],
-) -> Vec<u8> {
-    renderer.set_viewport(
-        queue,
-        [
-            origin.0 as f32,
-            origin.1 as f32,
-            size.0 as f32,
-            size.1 as f32,
-        ],
-    );
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("region test target"),
-        size: wgpu::Extent3d {
-            width: size.0 + origin.0,
-            height: size.1 + origin.1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let stride = ((size.0 + origin.0) * 4).div_ceil(256) * 256;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(stride) * u64::from(size.1 + origin.1),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let view = texture.create_view(&Default::default());
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        pass.set_viewport(
-            origin.0 as f32,
-            origin.1 as f32,
-            size.0 as f32,
-            size.1 as f32,
-            0.0,
-            1.0,
-        );
-        for frame in frames {
-            renderer.paint(&mut pass, frame);
-        }
-    }
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(stride),
-                rows_per_image: Some(size.1 + origin.1),
-            },
-        },
-        texture.size(),
-    );
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = mpsc::channel();
-    buffer
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, move |result| {
-            tx.send(result).unwrap();
-        });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(30)),
-        })
-        .unwrap();
-    rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
-    let mapped = buffer.slice(..).get_mapped_range().unwrap();
-    let result = mapped
-        .chunks_exact(stride as usize)
-        .skip(origin.1 as usize)
-        .take(size.1 as usize)
-        .flat_map(|r| {
-            r[origin.0 as usize * 4..(origin.0 + size.0) as usize * 4]
-                .iter()
-                .copied()
-        })
-        .collect();
-    drop(mapped);
-    buffer.unmap();
-    result
 }
-
-fn check_tile_failure_recovery(
-    renderer: &Arc<ViewportRenderer>,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-) {
-    let mut regions = RegionPreview::new(
-        renderer.clone(),
-        device.clone(),
-        queue.clone(),
-        egui::Context::default(),
-    );
-    // Drive the worker protocol explicitly to inject a transient allocation
-    // failure without depending on real memory exhaustion or thread timing.
-    let (requests, jobs) = mpsc::sync_channel(1);
-    let (results_tx, results) = mpsc::sync_channel(1);
-    regions.requests = requests;
-    regions.results = results;
-    regions.edge = 16;
-    let image = source(33, 17, false);
-    let visible = rect(0.0, 0.0, 33.0, 17.0);
-    let settings = BasicAdjustments::default();
-    let mut updates = FrameUpdates::new(device, queue);
-    let complete = |job: Request| {
-        let texture = renderer
-            .upload_region(device, queue, &job.source.buffer, job.border)
-            .unwrap();
-        results_tx
-            .send((job.generation, job.tile, Ok(texture)))
-            .unwrap();
-    };
-    regions.frames(renderer, device, &mut updates, &image, visible, &settings);
-    let first = jobs.recv_timeout(Duration::from_secs(1)).unwrap();
-    let failed_tile = first.tile;
-    results_tx
-        .send((
-            first.generation,
-            first.tile,
-            Err("simulated allocation failure".into()),
-        ))
-        .unwrap();
-    regions.frames(renderer, device, &mut updates, &image, visible, &settings);
-    assert!(regions.error.is_some());
-    assert!(regions.can_retry());
-    let second = jobs.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert_ne!(second.tile, failed_tile, "other tiles must keep refining");
-    complete(second);
-    let frames = regions.frames(renderer, device, &mut updates, &image, visible, &settings);
-    updates.flush();
-    assert_eq!(frames.len(), 1);
-    let old_pending = jobs.recv_timeout(Duration::from_secs(1)).unwrap();
-    // This is the Retry preview action: free the cache, clear failed tiles,
-    // and invalidate the outstanding result without decoding the image.
-    regions.reset();
-    assert!(regions.error.is_none());
-    assert!(regions.failed.is_empty());
-    complete(old_pending);
-    assert!(
-        regions
-            .frames(renderer, device, &mut updates, &image, visible, &settings)
-            .is_empty()
-    );
-    let retried = jobs.recv_timeout(Duration::from_secs(1)).unwrap();
-    assert_eq!(retried.tile, failed_tile);
-    assert_eq!(retried.generation, regions.generation);
-    complete(retried);
-    assert_eq!(
-        regions
-            .frames(renderer, device, &mut updates, &image, visible, &settings)
-            .len(),
-        1
-    );
-    updates.flush();
-    assert!(!regions.can_retry());
-    assert!(regions.error.is_none());
-
-    // A full channel represents queued work, not a failed image. Its eventual
-    // result restores scheduling rather than permanently disabling refinement.
-    regions.pending = false;
-    regions.frames(renderer, device, &mut updates, &image, visible, &settings);
-    updates.flush();
-    assert!(regions.pending);
-    assert!(regions.error.is_none());
-    complete(jobs.recv_timeout(Duration::from_secs(1)).unwrap());
-    regions.frames(renderer, device, &mut updates, &image, visible, &settings);
-    updates.flush();
-    assert!(regions.error.is_none());
-    assert!(regions.cache.len() >= 2);
-
-    // A disconnected worker is reported as unavailable instead of hanging in
-    // the pending state or offering a tile retry that cannot restart it.
-    drop(jobs);
-    drop(results_tx);
-    regions.frames(renderer, device, &mut updates, &image, visible, &settings);
-    updates.flush();
-    assert!(!regions.pending);
-    assert!(regions.error.is_some());
-    assert!(!regions.can_retry());
+impl Viewport {
+    /// The whole render target, viewport and margin.
+    fn extent(self) -> (u32, u32) {
+        (self.size.0 + self.origin.0, self.size.1 + self.origin.1)
+    }
+    fn rect(self) -> [f32; 4] {
+        let (x, y) = self.origin;
+        let (width, height) = self.size;
+        [x, y, width, height].map(|v| v as f32)
+    }
+    fn stride(self) -> u32 {
+        (self.extent().0 * 4).div_ceil(256) * 256
+    }
+    /// The viewport's bytes from padded target rows.
+    fn crop(self, mapped: &[u8]) -> Vec<u8> {
+        let columns = self.origin.0 as usize * 4..(self.origin.0 + self.size.0) as usize * 4;
+        mapped
+            .chunks_exact(self.stride() as usize)
+            .skip(self.origin.1 as usize)
+            .take(self.size.1 as usize)
+            .flat_map(|row| row[columns.clone()].iter().copied())
+            .collect()
+    }
 }
 
 /// A software device and renderer for one surface format.
@@ -390,52 +229,263 @@ impl Harness {
         &self,
         regions: &mut RegionPreview,
         updates: &mut FrameUpdates,
-        source: &Arc<DecodedImage>,
-        visible: egui::Rect,
-        settings: &BasicAdjustments,
+        scene: Scene<'_>,
     ) -> Vec<ViewportFrame> {
-        refined(
-            regions,
-            &self.renderer,
-            &self.device,
-            updates,
-            source,
-            visible,
-            settings,
-        )
+        refined(regions, updates, scene)
     }
+    fn upload(&self, image: &DecodedImage) -> SourceTexture {
+        self.renderer
+            .upload(&self.device, &self.queue, &image.buffer)
+            .unwrap()
+    }
+    fn upload_region(&self, image: &DecodedImage, tile: Tile) -> anyhow::Result<SourceTexture> {
+        self.renderer
+            .upload_region(&self.device, &self.queue, &image.buffer, tile)
+    }
+    /// Paint `frames` into a `size` viewport at `origin` and read it back.
     fn render(&self, size: (u32, u32), origin: (u32, u32), frames: &[ViewportFrame]) -> Vec<u8> {
-        render(
-            &self.renderer,
-            &self.device,
-            &self.queue,
-            self.format,
-            size,
-            origin,
-            frames,
-        )
+        let viewport = Viewport { size, origin };
+        self.renderer.set_viewport(&self.queue, viewport.rect());
+        let (width, height) = viewport.extent();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("region test target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(viewport.stride()) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.paint(&texture, viewport, frames);
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(viewport.stride()),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        self.queue.submit([encoder.finish()]);
+        self.read(&buffer, viewport)
     }
-    /// Untiled proxy-path frame showing the `visible` source pixels.
-    fn untiled(
+    /// An encoder that clears `target` and paints `frames` into the viewport.
+    fn paint(
         &self,
-        texture: &SourceTexture,
-        source: &DecodedImage,
-        visible: egui::Rect,
-        settings: &BasicAdjustments,
-    ) -> ViewportFrame {
-        let (w, h) = (source.buffer.width() as f32, source.buffer.height() as f32);
-        self.renderer.frame_region_adjusted(
+        target: &wgpu::Texture,
+        viewport: Viewport,
+        frames: &[ViewportFrame],
+    ) -> wgpu::CommandEncoder {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let view = target.create_view(&Default::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let [x, y, width, height] = viewport.rect();
+        pass.set_viewport(x, y, width, height, 0.0, 1.0);
+        for frame in frames {
+            self.renderer.paint(&mut pass, frame);
+        }
+        drop(pass);
+        encoder
+    }
+    /// Wait for the submitted copy into `buffer`, then crop the viewport.
+    fn read(&self, buffer: &wgpu::Buffer, viewport: Viewport) -> Vec<u8> {
+        let (tx, rx) = mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                tx.send(result).unwrap();
+            });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(30)),
+            })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        let mapped = buffer.slice(..).get_mapped_range().unwrap();
+        let result = viewport.crop(&mapped);
+        drop(mapped);
+        buffer.unmap();
+        result
+    }
+    /// Untiled proxy-path frame of `scene`, drawn from `texture`.
+    fn untiled(&self, texture: &SourceTexture, scene: Scene<'_>) -> ViewportFrame {
+        let buffer = &scene.image.buffer;
+        let (w, h) = (buffer.width() as f32, buffer.height() as f32);
+        let visible = scene.visible;
+        let uv = [
+            visible.min.x / w,
+            visible.min.y / h,
+            visible.width() / w,
+            visible.height() / h,
+        ];
+        self.renderer.frame(
             &self.device,
             texture,
-            settings,
-            [
-                visible.min.x / w,
-                visible.min.y / h,
-                visible.width() / w,
-                visible.height() / h,
-            ],
+            FrameDraw::filling(scene.settings, uv),
         )
     }
+}
+
+/// The region worker, driven by the test to inject failures without
+/// depending on real memory exhaustion or thread timing.
+struct Worker<'a> {
+    gpu: &'a Harness,
+    jobs: mpsc::Receiver<Request>,
+    results: mpsc::SyncSender<super::TileResult>,
+}
+impl Worker<'_> {
+    fn next(&self) -> Request {
+        self.jobs.recv_timeout(Duration::from_secs(1)).unwrap()
+    }
+    fn complete(&self, job: Request) {
+        let texture = self.gpu.upload_region(&job.source, job.border).unwrap();
+        self.results
+            .send((job.generation, job.tile, Ok(texture)))
+            .unwrap();
+    }
+    fn fail(&self, job: &Request) {
+        let error = Err("simulated allocation failure".into());
+        self.results
+            .send((job.generation, job.tile, error))
+            .unwrap();
+    }
+}
+
+/// Request the whole 33 x 17 recovery image and flush the frame updates.
+fn recovery_frames(
+    regions: &mut RegionPreview,
+    updates: &mut FrameUpdates,
+    image: &Arc<DecodedImage>,
+) -> Vec<ViewportFrame> {
+    let visible = rect(0.0, 0.0, 33.0, 17.0);
+    let frames = regions.frames(updates, image, visible, &BasicAdjustments::default());
+    updates.flush();
+    frames
+}
+
+/// A 33 x 17 image refined in 16px tiles by a test-driven worker.
+struct Recovery<'a> {
+    regions: RegionPreview,
+    updates: FrameUpdates,
+    image: Arc<DecodedImage>,
+    worker: Worker<'a>,
+}
+impl<'a> Recovery<'a> {
+    fn new(gpu: &'a Harness) -> Self {
+        let mut regions = gpu.regions();
+        let (requests, jobs) = mpsc::sync_channel(1);
+        let (results_tx, results) = mpsc::sync_channel(1);
+        regions.requests = requests;
+        regions.results = results;
+        regions.edge = 16;
+        Self {
+            regions,
+            updates: gpu.updates(),
+            image: source(33, 17, false),
+            worker: Worker {
+                gpu,
+                jobs,
+                results: results_tx,
+            },
+        }
+    }
+    fn frames(&mut self) -> Vec<ViewportFrame> {
+        recovery_frames(&mut self.regions, &mut self.updates, &self.image)
+    }
+
+    /// A failed tile does not stop the others; Retry frees the cache, clears
+    /// failed tiles and invalidates the outstanding result without decoding
+    /// the image, then requests the failed tile again.
+    fn check_failed_tile_retry(&mut self) {
+        self.frames();
+        let first = self.worker.next();
+        let failed_tile = first.tile;
+        self.worker.fail(&first);
+        self.frames();
+        assert!(self.regions.error.is_some());
+        assert!(self.regions.can_retry());
+        let second = self.worker.next();
+        assert_ne!(second.tile, failed_tile, "other tiles must keep refining");
+        self.worker.complete(second);
+        assert_eq!(self.frames().len(), 1);
+        let old_pending = self.worker.next();
+        // This is the Retry preview action.
+        self.regions.reset();
+        assert!(self.regions.error.is_none());
+        assert!(self.regions.failed.is_empty());
+        self.worker.complete(old_pending);
+        assert!(self.frames().is_empty());
+        let retried = self.worker.next();
+        assert_eq!(retried.tile, failed_tile);
+        assert_eq!(retried.generation, self.regions.generation);
+        self.worker.complete(retried);
+        assert_eq!(self.frames().len(), 1);
+        assert!(!self.regions.can_retry());
+        assert!(self.regions.error.is_none());
+    }
+
+    /// A full channel represents queued work, not a failed image. Its eventual
+    /// result restores scheduling rather than permanently disabling refinement.
+    fn check_full_channel_is_queued_work(&mut self) {
+        self.regions.pending = false;
+        self.frames();
+        assert!(self.regions.pending);
+        assert!(self.regions.error.is_none());
+        let job = self.worker.next();
+        self.worker.complete(job);
+        self.frames();
+        assert!(self.regions.error.is_none());
+        assert!(self.regions.cache.len() >= 2);
+    }
+
+    /// A disconnected worker is reported as unavailable instead of hanging in
+    /// the pending state or offering a tile retry that cannot restart it.
+    fn check_disconnected_worker(self) {
+        let Self {
+            mut regions,
+            mut updates,
+            image,
+            worker,
+        } = self;
+        drop(worker);
+        recovery_frames(&mut regions, &mut updates, &image);
+        assert!(!regions.pending);
+        assert!(regions.error.is_some());
+        assert!(!regions.can_retry());
+    }
+}
+
+fn check_tile_failure_recovery(gpu: &Harness) {
+    let mut recovery = Recovery::new(gpu);
+    recovery.check_failed_tile_retry();
+    recovery.check_full_channel_is_queued_work();
+    recovery.check_disconnected_worker();
 }
 
 fn assert_bytes_close(actual: &[u8], expected: &[u8], context: &str) {
@@ -486,15 +536,9 @@ fn assert_native_pixels(
 }
 
 /// A result requested for an old source is discarded by reset.
-fn check_stale_source_is_discarded(
-    gpu: &Harness,
-    regions: &mut RegionPreview,
-    updates: &mut FrameUpdates,
-) {
+fn check_stale_source_is_discarded(regions: &mut RegionPreview, updates: &mut FrameUpdates) {
     let old = source(67, 37, false);
     let frames = regions.frames(
-        &gpu.renderer,
-        &gpu.device,
         updates,
         &old,
         rect(0.0, 0.0, 67.0, 37.0),
@@ -513,10 +557,7 @@ fn check_tiles_match_untiled_across_pans_and_edits(
     updates: &mut FrameUpdates,
     image: &Arc<DecodedImage>,
 ) {
-    let texture = gpu
-        .renderer
-        .upload(&gpu.device, &gpu.queue, &image.buffer)
-        .unwrap();
+    let texture = gpu.upload(image);
     let full = rect(0.0, 0.0, 67.0, 37.0);
     let mut bindings = Vec::new();
     for settings in [
@@ -524,8 +565,8 @@ fn check_tiles_match_untiled_across_pans_and_edits(
         BasicAdjustments::exposure(1.25).unwrap(),
     ] {
         for (visible, size) in [(full, (67, 37)), (rect(14.25, 14.5, 51.5, 21.25), (97, 69))] {
-            let frames = gpu.refined(regions, updates, image, visible, &settings);
-            let reference = gpu.untiled(&texture, image, visible, &settings);
+            let frames = gpu.refined(regions, updates, scene(image, visible, &settings));
+            let reference = gpu.untiled(&texture, scene(image, visible, &settings));
             let expected = gpu.render(size, (7, 9), &[reference]);
             let actual = gpu.render(size, (7, 9), &frames);
             assert_bytes_close(&actual, &expected, &format!("{:?} {visible:?}", gpu.format));
@@ -560,17 +601,14 @@ fn check_compare_split(
     updates: &mut FrameUpdates,
     image: &Arc<DecodedImage>,
 ) {
-    let texture = gpu
-        .renderer
-        .upload(&gpu.device, &gpu.queue, &image.buffer)
-        .unwrap();
+    let texture = gpu.upload(image);
     let full = rect(0.0, 0.0, 67.0, 37.0);
     let (size, origin) = ((67, 37), (7, 9));
     let neutral = BasicAdjustments::default();
     let edited = BasicAdjustments::exposure(1.25).unwrap();
-    let before_frames = gpu.refined(regions, updates, image, full, &neutral);
+    let before_frames = gpu.refined(regions, updates, scene(image, full, &neutral));
     let before = gpu.render(size, origin, &before_frames);
-    let edited_frames = gpu.refined(regions, updates, image, full, &edited);
+    let edited_frames = gpu.refined(regions, updates, scene(image, full, &edited));
     let after = gpu.render(size, origin, &edited_frames);
     assert_ne!(before, after, "the edit must be visible");
     let row = size.0 as usize * 4;
@@ -578,7 +616,7 @@ fn check_compare_split(
     let split = 30 * 4;
     gpu.renderer
         .set_before_until(&gpu.queue, (origin.0 + 30) as f32);
-    let untiled = gpu.untiled(&texture, image, full, &edited);
+    let untiled = gpu.untiled(&texture, scene(image, full, &edited));
     for (name, frames) in [("tiled", edited_frames.as_slice()), ("untiled", &[untiled])] {
         let shown = gpu.render(size, origin, frames);
         for y in 0..size.1 as usize {
@@ -628,157 +666,178 @@ fn clipping_source(width: u32) -> Arc<DecodedImage> {
     })
 }
 
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+/// Overlay (shadows, highlights) combinations, in the order of
+/// [`CLIPPING_EXPECTED`].
+const FLAG_SETS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+/// Per [`clipping_source`] column: the expected pixel with each flag set;
+/// `None` keeps the plain pixel.
+const CLIPPING_EXPECTED: [[Option<[u8; 4]>; 8]; 4] = {
+    const B: Option<[u8; 4]> = Some(BLUE);
+    const R: Option<[u8; 4]> = Some(RED);
+    const N: Option<[u8; 4]> = None;
+    [
+        [N; 8],
+        [N, B, N, B, N, B, N, N],
+        [R, N, N, R, R, N, N, R],
+        [R, B, N, R, R, B, N, R],
+    ]
+};
+
+fn pixel_of(bytes: &[u8], x: usize) -> [u8; 4] {
+    bytes[x * 4..x * 4 + 4].try_into().unwrap()
+}
+
+/// A clipping source `width` pixels wide, shown whole at (7, 9).
+struct ClipView<'a> {
+    gpu: &'a Harness,
+    image: Arc<DecodedImage>,
+    texture: SourceTexture,
+    width: u32,
+}
+impl<'a> ClipView<'a> {
+    fn new(gpu: &'a Harness, width: u32) -> Self {
+        let image = clipping_source(width);
+        Self {
+            gpu,
+            texture: gpu.upload(&image),
+            image,
+            width,
+        }
+    }
+    fn scene<'s>(&'s self, settings: &'s BasicAdjustments) -> Scene<'s> {
+        scene(
+            &self.image,
+            rect(0.0, 0.0, self.width as f32, 2.0),
+            settings,
+        )
+    }
+    fn render(&self, frames: &[ViewportFrame]) -> Vec<u8> {
+        self.gpu.render((self.width, 2), (7, 9), frames)
+    }
+    fn overlay(&self, (shadows, highlights): (bool, bool)) {
+        let queue = &self.gpu.queue;
+        self.gpu
+            .renderer
+            .set_clipping_overlay(queue, shadows, highlights);
+    }
+    /// Tiled and untiled frames of the whole image.
+    fn frames(
+        &self,
+        regions: &mut RegionPreview,
+        updates: &mut FrameUpdates,
+        settings: &BasicAdjustments,
+    ) -> [Vec<ViewportFrame>; 2] {
+        let tiled = self.gpu.refined(regions, updates, self.scene(settings));
+        let untiled = vec![self.gpu.untiled(&self.texture, self.scene(settings))];
+        [tiled, untiled]
+    }
+}
+
+/// Every pixel of the two `shown` rows is its column's expected overlay with
+/// `FLAG_SETS[flags]`, or the `plain` pixel.
+fn check_columns(shown: &[u8], plain: &[u8], flags: usize, context: &str) {
+    let width = shown.len() / 8;
+    let pixels = shown.as_chunks::<4>().0.iter();
+    for (i, (shown, plain)) in pixels.zip(plain.as_chunks::<4>().0).enumerate() {
+        let (x, y) = (i % width, i / width);
+        let want = CLIPPING_EXPECTED[flags][x % 8].unwrap_or(*plain);
+        let set = FLAG_SETS[flags];
+        assert_eq!(*shown, want, "{context} {set:?} ({x},{y})");
+    }
+}
+
+/// The overlay replaces exactly the flagged positive-alpha pixels with pure
+/// red or blue, and disabled flags leave the output byte-identical.
+fn check_overlay_flags(view: &ClipView, frames: &[ViewportFrame], context: &str) {
+    view.overlay((false, false));
+    let plain = view.render(frames);
+    for (index, flags) in FLAG_SETS.into_iter().enumerate() {
+        view.overlay(flags);
+        check_columns(&view.render(frames), &plain, index, context);
+    }
+    view.overlay((false, false));
+    assert_eq!(view.render(frames), plain, "{context} off again");
+}
+
+/// Overlay flags in tiles and on the untiled path, at one source width.
+fn check_overlay_at_width(
+    gpu: &Harness,
+    regions: &mut RegionPreview,
+    updates: &mut FrameUpdates,
+    width: u32,
+) {
+    let view = ClipView::new(gpu, width);
+    let [tiled, untiled] = view.frames(regions, updates, &BasicAdjustments::default());
+    if width > 16 {
+        assert!(tiled.len() > 1, "{} tile frames", tiled.len());
+    }
+    for (name, frames) in [("tiled", &tiled), ("untiled", &untiled)] {
+        let context = format!("{:?} {width}px {name}", gpu.format);
+        check_overlay_flags(&view, frames, &context);
+    }
+    // Tiling must not change a single byte, with every overlay combination.
+    for flags in FLAG_SETS {
+        view.overlay(flags);
+        let (tiled, untiled) = (view.render(&tiled), view.render(&untiled));
+        let format = gpu.format;
+        assert_eq!(
+            tiled, untiled,
+            "{format:?} {width}px tiled equals untiled with {flags:?}"
+        );
+    }
+    view.overlay((false, false));
+
+    // The overlay tests the edited output: +3 EV pushes mid-gray to >= 1.
+    let bright = BasicAdjustments::exposure(3.0).unwrap();
+    let frames = view.frames(regions, updates, &bright);
+    view.overlay((false, true));
+    for (name, frames) in ["tiled", "untiled"].into_iter().zip(&frames) {
+        let shown = view.render(frames);
+        let mid_gray = shown.as_chunks::<4>().0.iter().skip(2).step_by(8);
+        for (i, pixel) in mid_gray.enumerate() {
+            let at = "brightened mid-gray";
+            assert_eq!(*pixel, RED, "{:?} {width}px {name} {at} {i}", gpu.format);
+        }
+    }
+    view.overlay((false, false));
+}
+
+/// The before side of a split, and the held original, are flagged from the
+/// unedited source; the darkened edit side is not.
+fn check_overlay_before_side(gpu: &Harness) {
+    let view = ClipView::new(gpu, 8);
+    let dark = BasicAdjustments::exposure(-3.0).unwrap();
+    let frames = [gpu.untiled(&view.texture, view.scene(&dark))];
+    gpu.renderer.set_before_until(&gpu.queue, (7 + 4) as f32);
+    view.overlay((false, false));
+    let plain = view.render(&frames);
+    view.overlay((true, true));
+    let shown = view.render(&frames);
+    let pixel = |x| pixel_of(&shown, x);
+    assert_eq!(pixel(0), RED, "before side flags the white");
+    assert_eq!(pixel(1), BLUE, "before side flags the black");
+    let edit_side = pixel_of(&plain, 4);
+    assert_eq!(
+        pixel(4),
+        edit_side,
+        "dark edit side is not highlight clipped"
+    );
+    assert_eq!(pixel(5), BLUE, "channel at black stays shadow clipped");
+    gpu.renderer.set_before_until(&gpu.queue, 0.0);
+    view.overlay((false, false));
+}
+
 /// The overlay replaces exactly the flagged positive-alpha pixels with pure
 /// red or blue, in tiles and on the untiled path, and disabled flags leave the
 /// output byte-identical. Flagging follows what each fragment shows.
 fn check_clipping_overlay(gpu: &Harness, regions: &mut RegionPreview, updates: &mut FrameUpdates) {
-    const RED: [u8; 4] = [255, 0, 0, 255];
-    const BLUE: [u8; 4] = [0, 0, 255, 255];
-    let pixel_of =
-        |bytes: &[u8], x: usize| -> [u8; 4] { bytes[x * 4..x * 4 + 4].try_into().unwrap() };
-    // Per column: expected pixel with (shadows, highlights) enabled; None keeps `plain`.
-    let expected: [[Option<[u8; 4]>; 8]; 4] = [
-        [None; 8],
-        [
-            None,
-            Some(BLUE),
-            None,
-            Some(BLUE),
-            None,
-            Some(BLUE),
-            None,
-            None,
-        ],
-        [
-            Some(RED),
-            None,
-            None,
-            Some(RED),
-            Some(RED),
-            None,
-            None,
-            Some(RED),
-        ],
-        [
-            Some(RED),
-            Some(BLUE),
-            None,
-            Some(RED),
-            Some(RED),
-            Some(BLUE),
-            None,
-            Some(RED),
-        ],
-    ];
-    let neutral = BasicAdjustments::default();
     // One tile (8 wide) and several tiles (40 wide, edge 16).
     for width in [8u32, 40] {
-        let image = clipping_source(width);
-        let texture = gpu
-            .renderer
-            .upload(&gpu.device, &gpu.queue, &image.buffer)
-            .unwrap();
-        let full = rect(0.0, 0.0, width as f32, 2.0);
-        let (size, origin) = ((width, 2), (7, 9));
-        let stride = width as usize * 4;
-        let tiled = gpu.refined(regions, updates, &image, full, &neutral);
-        if width > 16 {
-            assert!(tiled.len() > 1, "{} tile frames", tiled.len());
-        }
-        let untiled = [gpu.untiled(&texture, &image, full, &neutral)];
-        let cases = [("tiled", tiled.as_slice()), ("untiled", untiled.as_slice())];
-        let flag_sets = [(false, false), (true, false), (false, true), (true, true)];
-        for (name, frames) in cases {
-            let context = format!("{:?} {width}px {name}", gpu.format);
-            gpu.renderer.set_clipping_overlay(&gpu.queue, false, false);
-            let plain = gpu.render(size, origin, frames);
-            for (flags, columns) in flag_sets.into_iter().zip(expected) {
-                gpu.renderer
-                    .set_clipping_overlay(&gpu.queue, flags.0, flags.1);
-                let shown = gpu.render(size, origin, frames);
-                for y in 0..2 {
-                    let line = y * stride..(y + 1) * stride;
-                    let (row, base) = (&shown[line.clone()], &plain[line]);
-                    for x in 0..width as usize {
-                        let want = columns[x % 8].unwrap_or_else(|| pixel_of(base, x));
-                        assert_eq!(pixel_of(row, x), want, "{context} {flags:?} ({x},{y})");
-                    }
-                }
-            }
-            gpu.renderer.set_clipping_overlay(&gpu.queue, false, false);
-            assert_eq!(
-                gpu.render(size, origin, frames),
-                plain,
-                "{context} off again"
-            );
-        }
-        // Tiling must not change a single byte, with every overlay combination.
-        for flags in flag_sets {
-            gpu.renderer
-                .set_clipping_overlay(&gpu.queue, flags.0, flags.1);
-            assert_eq!(
-                gpu.render(size, origin, &tiled),
-                gpu.render(size, origin, &untiled),
-                "{:?} {width}px tiled equals untiled with {flags:?}",
-                gpu.format
-            );
-        }
-        gpu.renderer.set_clipping_overlay(&gpu.queue, false, false);
-
-        // The overlay tests the edited output: +3 EV pushes mid-gray to >= 1.
-        let bright = BasicAdjustments::exposure(3.0).unwrap();
-        let bright_tiled = gpu.refined(regions, updates, &image, full, &bright);
-        let bright_untiled = [gpu.untiled(&texture, &image, full, &bright)];
-        for (name, frames) in [
-            ("tiled", bright_tiled.as_slice()),
-            ("untiled", bright_untiled.as_slice()),
-        ] {
-            gpu.renderer.set_clipping_overlay(&gpu.queue, false, true);
-            let shown = gpu.render(size, origin, frames);
-            for y in 0..2 {
-                for x in (2..width as usize).step_by(8) {
-                    assert_eq!(
-                        pixel_of(&shown[y * stride..], x),
-                        RED,
-                        "{:?} {width}px {name} brightened mid-gray ({x},{y})",
-                        gpu.format
-                    );
-                }
-            }
-            gpu.renderer.set_clipping_overlay(&gpu.queue, false, false);
-        }
+        check_overlay_at_width(gpu, regions, updates, width);
     }
-    // The before side of a split, and the held original, are flagged from the
-    // unedited source; the darkened edit side is not.
-    let image = clipping_source(8);
-    let texture = gpu
-        .renderer
-        .upload(&gpu.device, &gpu.queue, &image.buffer)
-        .unwrap();
-    let full = rect(0.0, 0.0, 8.0, 2.0);
-    let (size, origin) = ((8, 2), (7, 9));
-    let dark = BasicAdjustments::exposure(-3.0).unwrap();
-    let frames = [gpu.untiled(&texture, &image, full, &dark)];
-    gpu.renderer
-        .set_before_until(&gpu.queue, (origin.0 + 4) as f32);
-    gpu.renderer.set_clipping_overlay(&gpu.queue, false, false);
-    let plain = gpu.render(size, origin, &frames);
-    gpu.renderer.set_clipping_overlay(&gpu.queue, true, true);
-    let shown = gpu.render(size, origin, &frames);
-    assert_eq!(pixel_of(&shown, 0), RED, "before side flags the white");
-    assert_eq!(pixel_of(&shown, 1), BLUE, "before side flags the black");
-    assert_eq!(
-        pixel_of(&shown, 4),
-        pixel_of(&plain, 4),
-        "dark edit side is not highlight clipped"
-    );
-    assert_eq!(
-        pixel_of(&shown, 5),
-        BLUE,
-        "channel at black stays shadow clipped"
-    );
-    gpu.renderer.set_before_until(&gpu.queue, 0.0);
-    gpu.renderer.set_clipping_overlay(&gpu.queue, false, false);
+    check_overlay_before_side(gpu);
 }
 
 /// Tone curves are shared by every frame of the renderer: tiles and the
@@ -796,13 +855,10 @@ fn check_tone_curves(
     edit.color.scalars.saturation = 0.2;
     let settings = BasicAdjustments::new(&edit).unwrap();
     gpu.renderer.set_adjustments(&gpu.queue, &settings).unwrap();
-    let texture = gpu
-        .renderer
-        .upload(&gpu.device, &gpu.queue, &image.buffer)
-        .unwrap();
+    let texture = gpu.upload(image);
     let full = rect(0.0, 0.0, 67.0, 37.0);
-    let frames = gpu.refined(regions, updates, image, full, &settings);
-    let reference = gpu.untiled(&texture, image, full, &settings);
+    let frames = gpu.refined(regions, updates, scene(image, full, &settings));
+    let reference = gpu.untiled(&texture, scene(image, full, &settings));
     let expected = gpu.render((67, 37), (7, 9), &[reference]);
     let actual = gpu.render((67, 37), (7, 9), &frames);
     assert_bytes_close(&actual, &expected, &format!("{:?} curves", gpu.format));
@@ -819,7 +875,7 @@ fn check_cache_stays_bounded(
     regions.reset();
     let settings = BasicAdjustments::default();
     for view in [rect(0.0, 0.0, 257.0, 257.0), rect(180.0, 180.0, 77.0, 77.0)] {
-        gpu.refined(regions, updates, large, view, &settings);
+        gpu.refined(regions, updates, scene(large, view, &settings));
         assert_eq!(regions.cache.len(), CACHE_TILES);
     }
     assert!(!regions.pending);
@@ -833,12 +889,9 @@ fn check_texture_limited_tiles(gpu: &Harness, limited: &Harness, large: &Arc<Dec
     let mut updates = limited.updates();
     let visible = rect(60.25, 60.5, 128.5, 125.25);
     let settings = BasicAdjustments::exposure(-0.5).unwrap();
-    let frames = limited.refined(&mut regions, &mut updates, large, visible, &settings);
-    let texture = gpu
-        .renderer
-        .upload(&gpu.device, &gpu.queue, &large.buffer)
-        .unwrap();
-    let reference = gpu.untiled(&texture, large, visible, &settings);
+    let frames = limited.refined(&mut regions, &mut updates, scene(large, visible, &settings));
+    let texture = gpu.upload(large);
+    let reference = gpu.untiled(&texture, scene(large, visible, &settings));
     let expected = gpu.render((63, 61), (0, 0), &[reference]);
     let actual = limited.render((63, 61), (0, 0), &frames);
     assert_bytes_close(&actual, &expected, &format!("{:?} limited", gpu.format));
@@ -848,12 +901,7 @@ fn check_texture_limited_tiles(gpu: &Harness, limited: &Harness, large: &Arc<Dec
         width: 65,
         height: 1,
     };
-    assert!(
-        limited
-            .renderer
-            .upload_region(&limited.device, &limited.queue, &large.buffer, too_wide)
-            .is_err()
-    );
+    assert!(limited.upload_region(large, too_wide).is_err());
 }
 
 fn check_invalid_tile_uploads_fail(gpu: &Harness, image: &DecodedImage) {
@@ -871,11 +919,7 @@ fn check_invalid_tile_uploads_fail(gpu: &Harness, image: &DecodedImage) {
             height: 1,
         },
     ] {
-        assert!(
-            gpu.renderer
-                .upload_region(&gpu.device, &gpu.queue, &image.buffer, tile)
-                .is_err()
-        );
+        assert!(gpu.upload_region(image, tile).is_err());
     }
 }
 
@@ -897,11 +941,11 @@ fn full_resolution_regions_match_untiled_and_reject_stale_uploads() {
     ] {
         let gpu = Harness::new(&device, &queue, format);
         let limited = Harness::new(&limited_device, &limited_queue, format);
-        check_tile_failure_recovery(&gpu.renderer, &device, &queue);
+        check_tile_failure_recovery(&gpu);
         let mut regions = gpu.regions();
         regions.edge = 16;
         let mut updates = gpu.updates();
-        check_stale_source_is_discarded(&gpu, &mut regions, &mut updates);
+        check_stale_source_is_discarded(&mut regions, &mut updates);
         let image = source(67, 37, true);
         check_tiles_match_untiled_across_pans_and_edits(&gpu, &mut regions, &mut updates, &image);
         check_compare_split(&gpu, &mut regions, &mut updates, &image);

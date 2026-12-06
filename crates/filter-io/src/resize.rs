@@ -1,5 +1,6 @@
 //! Bounded, post-adjustment area reduction in straight linear working space.
 use anyhow::{Context, Result, ensure};
+use filter_core::buffer::{accumulate_premultiplied, unpremultiply};
 use half::f16;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -64,8 +65,9 @@ impl<'a, I: Iterator<Item = Result<Vec<Pixel>>>> ResizeBands<'a, I> {
         target: (u32, u32),
         cancel: &'a AtomicBool,
     ) -> Result<Self> {
+        let reduces = |target: u32, source: u32| target > 0 && target <= source;
         ensure!(
-            target.0 > 0 && target.1 > 0 && target.0 <= source.0 && target.1 <= source.1,
+            reduces(target.0, source.0) && reduces(target.1, source.1),
             "Resize dimensions must be positive and cannot enlarge the source"
         );
         ensure!(
@@ -96,61 +98,51 @@ impl<'a, I: Iterator<Item = Result<Vec<Pixel>>>> ResizeBands<'a, I> {
         })
     }
 
+    /// Replace the consumed band with the next one from the producer.
+    fn next_band(&mut self) -> Result<()> {
+        check_cancel(self.cancel)?;
+        // Release the consumed band before requesting another GPU row band.
+        self.band = Vec::new();
+        self.offset = 0;
+        self.band = self
+            .bands
+            .next()
+            .context("Too few resize source pixels")??;
+        let (len, width) = (self.band.len(), self.source.0 as usize);
+        let whole_rows = len > 0 && len.is_multiple_of(width);
+        let remaining = (self.source.1 - self.source_y) as usize;
+        ensure!(
+            whole_rows && len / width <= remaining,
+            "Invalid resize source band length"
+        );
+        Ok(())
+    }
+
+    /// Reduce source row `y` horizontally into `self.horizontal`, as
+    /// premultiplied sums. Rows must be requested in order; repeats are cached.
     fn horizontal_row(&mut self, y: u32) -> Result<()> {
         if self.cached_y == Some(y) {
             return Ok(());
         }
         ensure!(y == self.source_y, "Out-of-order resize source row");
         if self.offset == self.band.len() {
-            check_cancel(self.cancel)?;
-            // Release the consumed band before requesting another GPU row band.
-            self.band = Vec::new();
-            self.offset = 0;
-            self.band = self
-                .bands
-                .next()
-                .context("Too few resize source pixels")??;
-            ensure!(
-                !self.band.is_empty()
-                    && self.band.len().is_multiple_of(self.source.0 as usize)
-                    && self.band.len() / self.source.0 as usize
-                        <= (self.source.1 - self.source_y) as usize,
-                "Invalid resize source band length"
-            );
+            self.next_band()?;
         }
-        let row = &self.band[self.offset..self.offset + self.source.0 as usize];
-        let sw = u64::from(self.source.0);
-        let dw = u64::from(self.target.0);
+        let width = self.source.0 as usize;
+        let row = &self.band[self.offset..self.offset + width];
+        let (sw, dw) = (u64::from(self.source.0), u64::from(self.target.0));
         let mut taps = 0_u64;
         for (x, result) in self.horizontal.iter_mut().enumerate() {
             let start = x as u64 * sw;
-            let end = start + sw;
             let mut sum = [0.0; 4];
-            for ix in start / dw..end.div_ceil(dw) {
-                if taps.is_multiple_of(4096) {
-                    check_cancel(self.cancel)?;
-                }
+            for ix in start / dw..(start + sw).div_ceil(dw) {
+                check_cancel_every(self.cancel, taps)?;
                 taps += 1;
-                let weight = (end.min((ix + 1) * dw) - start.max(ix * dw)) as f64 / sw as f64;
-                let pixel = row[ix as usize].map(f16::to_f64);
-                let alpha = if pixel[3].is_finite() {
-                    pixel[3].clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                // Fully transparent hidden RGB, including NaN/Inf, cannot bleed into edges.
-                if alpha > 0.0 {
-                    for c in 0..3 {
-                        if pixel[c].is_finite() {
-                            sum[c] += pixel[c] * alpha * weight;
-                        }
-                    }
-                    sum[3] += alpha * weight;
-                }
+                accumulate_premultiplied(&mut sum, row[ix as usize], overlap(start, sw, ix, dw));
             }
             *result = sum;
         }
-        self.offset += self.source.0 as usize;
+        self.offset += width;
         self.source_y += 1;
         self.cached_y = Some(y);
         Ok(())
@@ -159,40 +151,48 @@ impl<'a, I: Iterator<Item = Result<Vec<Pixel>>>> ResizeBands<'a, I> {
     fn row(&mut self) -> Result<Vec<Pixel>> {
         check_cancel(self.cancel)?;
         self.sum.fill([0.0; 4]);
-        let sh = u64::from(self.source.1);
-        let dh = u64::from(self.target.1);
+        let (sh, dh) = (u64::from(self.source.1), u64::from(self.target.1));
         let start = u64::from(self.output_y) * sh;
-        let end = start + sh;
-        for iy in start / dh..end.div_ceil(dh) {
+        for iy in start / dh..(start + sh).div_ceil(dh) {
             self.horizontal_row(iy as u32)?;
-            let weight = (end.min((iy + 1) * dh) - start.max(iy * dh)) as f64 / sh as f64;
-            for (x, (sum, row)) in self.sum.iter_mut().zip(&self.horizontal).enumerate() {
-                if x.is_multiple_of(4096) {
-                    check_cancel(self.cancel)?;
-                }
-                for c in 0..4 {
-                    sum[c] += row[c] * weight;
-                }
+            self.add_horizontal(overlap(start, sh, iy, dh))?;
+        }
+        let output = self.unpremultiplied_sum()?;
+        self.output_y += 1;
+        Ok(output)
+    }
+
+    /// Add the cached horizontal row to the output sums with `weight`.
+    fn add_horizontal(&mut self, weight: f64) -> Result<()> {
+        for (x, (sum, row)) in self.sum.iter_mut().zip(&self.horizontal).enumerate() {
+            check_cancel_every(self.cancel, x as u64)?;
+            for c in 0..4 {
+                sum[c] += row[c] * weight;
             }
         }
+        Ok(())
+    }
+
+    /// The finished output row, back in straight alpha.
+    fn unpremultiplied_sum(&self) -> Result<Vec<Pixel>> {
         let mut output = Vec::new();
         output
             .try_reserve_exact(self.target.0 as usize)
             .context("Could not allocate resized output row")?;
         for (x, sum) in self.sum.iter().enumerate() {
-            if x.is_multiple_of(4096) {
-                check_cancel(self.cancel)?;
-            }
-            output.push([
-                f16::from_f64(if sum[3] > 0.0 { sum[0] / sum[3] } else { 0.0 }),
-                f16::from_f64(if sum[3] > 0.0 { sum[1] / sum[3] } else { 0.0 }),
-                f16::from_f64(if sum[3] > 0.0 { sum[2] / sum[3] } else { 0.0 }),
-                f16::from_f64(sum[3].clamp(0.0, 1.0)),
-            ]);
+            check_cancel_every(self.cancel, x as u64)?;
+            // Footprint weights are normalized: the total area is one.
+            output.push(unpremultiply(*sum, 1.0));
         }
-        self.output_y += 1;
         Ok(output)
     }
+}
+
+/// The fraction of the footprint `start..start + len` covered by source cell
+/// `index`, whose cells are `step` wide in the same integer units.
+fn overlap(start: u64, len: u64, index: u64, step: u64) -> f64 {
+    let covered = (start + len).min((index + 1) * step) - start.max(index * step);
+    covered as f64 / len as f64
 }
 
 impl<I: Iterator<Item = Result<Vec<Pixel>>>> Iterator for ResizeBands<'_, I> {
@@ -228,6 +228,16 @@ impl<I: Iterator<Item = Result<Vec<Pixel>>>> Iterator for ResizeBands<'_, I> {
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), filter_core::Cancelled);
     Ok(())
+}
+
+/// Check for cancellation on every 4096th `count`, bounding the cost in
+/// inner loops.
+fn check_cancel_every(cancel: &AtomicBool, count: u64) -> Result<()> {
+    if count.is_multiple_of(4096) {
+        check_cancel(cancel)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

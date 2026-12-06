@@ -34,18 +34,7 @@ impl GpuHistogram {
     }
     /// Like [`Self::new`], sharing an existing LUT texture on the same device.
     pub fn with_lut_cache(device: &wgpu::Device, cache: &crate::LutCache) -> Result<Self> {
-        let limits = device.limits();
-        ensure!(
-            limits.max_buffer_size >= BYTES
-                && limits.max_storage_buffer_binding_size >= BYTES
-                && limits.max_compute_workgroup_storage_size >= BYTES as u32
-                && limits.max_compute_invocations_per_workgroup >= 256
-                && limits.max_compute_workgroup_size_x >= 16
-                && limits.max_compute_workgroup_size_y >= 16,
-            "Device limits cannot support the preview histogram"
-        );
-        super::ensure_curve_limits(device)?;
-        let shader = super::pipeline_shader(device, include_str!("histogram.wgsl"));
+        ensure_limits(device)?;
         let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("histogram pass bindings"),
             entries: &[
@@ -54,17 +43,12 @@ impl GpuHistogram {
                 stages::storage(2),
             ],
         });
-        let stage_layout = stages::layout(device);
-        let layout =
-            stages::pipeline_layout(device, "histogram layout", &pass_layout, &stage_layout);
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("edited preview histogram"),
-            layout: Some(&layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (pipeline, stage_layout) = stages::compute_pipeline(
+            device,
+            "edited preview histogram",
+            include_str!("histogram.wgsl"),
+            &pass_layout,
+        );
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("histogram adjustments"),
             contents: bytemuck::cast_slice(&params_rows(&BasicAdjustments::default(), [1.0; 2])),
@@ -85,9 +69,7 @@ impl GpuHistogram {
             device,
             &stage_layout,
             "histogram stage bindings",
-            &curves.buffer,
-            lut.view(),
-            lut.params(),
+            crate::stage_resources(&curves, &lut),
         );
         Ok(Self {
             pipeline,
@@ -124,48 +106,17 @@ impl GpuHistogram {
         adjustments: &BasicAdjustments,
         generation: u64,
     ) -> Result<bool> {
-        ensure!(
-            source.width.max(source.height) <= MAX_HISTOGRAM_EDGE,
-            "Histogram source must be a preview of at most 2048px per edge"
-        );
-        let (groups_x, groups_y) = (source.width.div_ceil(16), source.height.div_ceil(16));
-        ensure!(
-            groups_x.max(groups_y) <= device.limits().max_compute_workgroups_per_dimension,
-            "Histogram exceeds granted compute dispatch limits"
-        );
+        let groups = dispatch_groups(device, source)?;
         let job = Job {
             generation,
             pixels: u64::from(source.width) * u64::from(source.height),
         };
         self.lut.check(adjustments)?;
+        self.bind_source(device, &source.view);
+        let (_, bindings) = self.bindings.as_ref().expect("bound above");
         // Queue writes happen only once a readback slot is available.
         Ok(self.readback.submit(device, job, |readback| {
             self.lut.write(queue, adjustments);
-            if self
-                .bindings
-                .as_ref()
-                .is_none_or(|(view, _)| *view != source.view)
-            {
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("histogram source and counters"),
-                    layout: &self.pass_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&source.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.params.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.counters.as_entire_binding(),
-                        },
-                    ],
-                });
-                self.bindings = Some((source.view.clone(), group));
-            }
             queue.write_buffer(
                 &self.params,
                 0,
@@ -179,13 +130,29 @@ impl GpuHistogram {
             {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bindings.as_ref().unwrap().1, &[]);
+                pass.set_bind_group(0, bindings, &[]);
                 pass.set_bind_group(stages::GROUP, &self.stage_bindings, &[]);
-                pass.dispatch_workgroups(groups_x, groups_y, 1);
+                pass.dispatch_workgroups(groups[0], groups[1], 1);
             }
             encoder.copy_buffer_to_buffer(&self.counters, 0, readback, 0, BYTES);
             queue.submit([encoder.finish()]);
         }))
+    }
+    /// Bind `view` as the pass source, unless it is already bound.
+    fn bind_source(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) {
+        if self.bindings.as_ref().is_some_and(|(old, _)| old == view) {
+            return;
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("histogram source and counters"),
+            layout: &self.pass_layout,
+            entries: &stages::entries([
+                wgpu::BindingResource::TextureView(view),
+                self.params.as_entire_binding(),
+                self.counters.as_entire_binding(),
+            ]),
+        });
+        self.bindings = Some((view.clone(), group));
     }
 
     /// Call after the app's ordinary nonblocking device poll. Each returned slot
@@ -211,6 +178,36 @@ impl GpuHistogram {
             .map(|(job, result)| (job.generation, result))
             .collect()
     }
+}
+
+/// Fails unless the device can run the histogram pass.
+fn ensure_limits(device: &wgpu::Device) -> Result<()> {
+    let limits = device.limits();
+    let buffers = limits.max_buffer_size >= BYTES
+        && limits.max_storage_buffer_binding_size >= BYTES
+        && limits.max_compute_workgroup_storage_size >= BYTES as u32;
+    let workgroup = limits.max_compute_invocations_per_workgroup >= 256
+        && limits.max_compute_workgroup_size_x >= 16
+        && limits.max_compute_workgroup_size_y >= 16;
+    ensure!(
+        buffers && workgroup,
+        "Device limits cannot support the preview histogram"
+    );
+    super::ensure_curve_limits(device)
+}
+
+/// The 16x16 workgroups covering `source`, checked against the size limits.
+fn dispatch_groups(device: &wgpu::Device, source: &SourceTexture) -> Result<[u32; 2]> {
+    ensure!(
+        source.width.max(source.height) <= MAX_HISTOGRAM_EDGE,
+        "Histogram source must be a preview of at most 2048px per edge"
+    );
+    let groups = [source.width.div_ceil(16), source.height.div_ceil(16)];
+    ensure!(
+        groups[0].max(groups[1]) <= device.limits().max_compute_workgroups_per_dimension,
+        "Histogram exceeds granted compute dispatch limits"
+    );
+    Ok(groups)
 }
 
 /// `HistogramParams`: the basic rows, then the full source size in pixels.

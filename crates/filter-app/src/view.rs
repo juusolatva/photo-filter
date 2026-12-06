@@ -16,9 +16,32 @@ pub struct ViewInput {
     pub pointer: Option<egui::Pos2>,
 }
 
+/// The canvas area and the display scale an image is placed in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Canvas {
+    pub viewport: egui::Rect,
+    pub pixels_per_point: f32,
+}
+impl Canvas {
+    /// Points per source pixel that fit `source_size` in the viewport, or None
+    /// for empty, NaN or infinite geometry, which would poison zoom and pan.
+    /// Inputs are checked directly because f32::min discards a NaN or infinite
+    /// operand (e.g. from a zero source dimension).
+    fn fit(self, source_size: egui::Vec2) -> Option<f32> {
+        let valid_source = source_size.is_finite() && source_size.min_elem() > 0.0;
+        let valid_scale = self.pixels_per_point.is_finite() && self.pixels_per_point > 0.0;
+        let fit =
+            (self.viewport.width() / source_size.x).min(self.viewport.height() / source_size.y);
+        let valid_fit = fit.is_finite() && fit > 0.0;
+        (self.viewport.is_finite() && valid_source && valid_scale && valid_fit).then_some(fit)
+    }
+}
+
 /// Where the image lands on the canvas this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
+    /// The canvas viewport in points.
+    pub viewport: egui::Rect,
     /// Whole image rectangle in points, possibly extending past the viewport.
     pub image: egui::Rect,
     /// Part of `image` inside the viewport, pixel-aligned at 100%.
@@ -49,42 +72,21 @@ impl ViewState {
         *self = Self::default();
     }
 
-    /// Apply this frame's input and place a `source_size` image in `viewport`.
+    /// Apply this frame's input and place a `source_size` image on `canvas`.
     /// Returns None, ignoring the input, when the viewport has no finite area.
     pub fn place(
         &mut self,
-        viewport: egui::Rect,
+        canvas: Canvas,
         source_size: egui::Vec2,
-        pixels_per_point: f32,
         input: ViewInput,
     ) -> Option<Placement> {
-        let fit = (viewport.width() / source_size.x).min(viewport.height() / source_size.y);
-        // Reject empty, NaN or infinite geometry, which would poison zoom and
-        // pan. Inputs are checked directly because f32::min discards a NaN or
-        // infinite operand (e.g. from a zero source dimension).
-        let finite = viewport.is_finite()
-            && source_size.is_finite()
-            && source_size.min_elem() > 0.0
-            && pixels_per_point.is_finite()
-            && pixels_per_point > 0.0;
-        if !finite || !fit.is_finite() || fit <= 0.0 {
-            return None;
-        }
+        let fit = canvas.fit(source_size)?;
+        let Canvas {
+            viewport,
+            pixels_per_point,
+        } = canvas;
         let physical_fit = fit * pixels_per_point;
-        if input.native_zoom {
-            self.native_pixels = true;
-            self.pan = egui::Vec2::ZERO;
-        }
-        if self.native_pixels {
-            // Recomputed every frame so 100% survives resizing and DPI changes.
-            self.zoom = 1.0 / physical_fit;
-        }
-        if let Some(drag) = input.drag {
-            self.pan += drag;
-        }
-        if input.scroll != 0.0 {
-            self.zoom_around(viewport.center(), physical_fit, input.scroll, input.pointer);
-        }
+        self.apply_input(input, viewport.center(), physical_fit);
         let mut image = egui::Rect::from_center_size(
             viewport.center() + self.pan,
             source_size * fit * self.zoom,
@@ -97,6 +99,7 @@ impl ViewState {
             visible = pixel_aligned(image.intersect(viewport), pixels_per_point);
         }
         Some(Placement {
+            viewport,
             image,
             visible,
             physical_scale: if self.native_pixels {
@@ -107,22 +110,34 @@ impl ViewState {
         })
     }
 
+    /// Update zoom and pan from this frame's input around the viewport `center`.
+    fn apply_input(&mut self, input: ViewInput, center: egui::Pos2, physical_fit: f32) {
+        if input.native_zoom {
+            self.native_pixels = true;
+            self.pan = egui::Vec2::ZERO;
+        }
+        if self.native_pixels {
+            // Recomputed every frame so 100% survives resizing and DPI changes.
+            self.zoom = 1.0 / physical_fit;
+        }
+        if let Some(drag) = input.drag {
+            self.pan += drag;
+        }
+        if input.scroll != 0.0 {
+            self.zoom_around(center, physical_fit, input);
+        }
+    }
+
     /// Scroll zoom keeps the image point under the pointer fixed and leaves
     /// 100% mode. Limits allow 1% to 3200% physical scale, always including Fit.
-    fn zoom_around(
-        &mut self,
-        center: egui::Pos2,
-        physical_fit: f32,
-        scroll: f32,
-        pointer: Option<egui::Pos2>,
-    ) {
+    fn zoom_around(&mut self, center: egui::Pos2, physical_fit: f32, input: ViewInput) {
         self.native_pixels = false;
         let old = self.zoom;
-        self.zoom = (self.zoom * (scroll * 0.002).exp()).clamp(
+        self.zoom = (self.zoom * (input.scroll * 0.002).exp()).clamp(
             (0.01 / physical_fit).min(0.1),
             (32.0 / physical_fit).max(1.0),
         );
-        if let Some(pointer) = pointer {
+        if let Some(pointer) = input.pointer {
             let offset = pointer - center;
             self.pan = offset - (offset - self.pan) * (self.zoom / old);
         }
