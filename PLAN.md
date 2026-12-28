@@ -1135,13 +1135,13 @@ workspace tests and every ignored software-GPU test, including the 36.6MP export
 regression. Software-GPU tests honor backend selection and log their adapters; absent adapters fail
 rather than skip. GPU tests run serially to bound memory/device pressure. Read-only permissions,
 immutable action pins, main-only cache saves, timeouts and cancellation of superseded runs are
-configured. Release packaging, CLI work and native desktop checks remain pending.
+configured. CI also runs weekly on `main` (since 2026-12-28). Release packaging, CLI work and native desktop checks remain pending.
 
 SonarQube CI status (2026-11-17): a separate 30-minute Ubuntu job generates LCOV from locked
 workspace tests, including ignored software-GPU regressions on lavapipe, with pinned
 `cargo-llvm-cov` and publishes source analysis/coverage to the existing SonarQube Cloud project.
-Fork and Dependabot PRs run coverage without authenticated analysis; trusted PRs, main pushes and
-manual dispatch can scan. Rust and weekly Sonar package caches save only from main. Unit-test
+Fork and Dependabot PRs run coverage without authenticated analysis; trusted PRs, main pushes,
+weekly scheduled runs and manual dispatch can scan. Rust and weekly Sonar package caches save only from main. Unit-test
 modules live under each crate's `tests/unit` directory, excluded from production coverage and
 detected as tests; scan arguments pin the SonarCloud endpoint and pass an absolute LCOV path for
 Cargo module analysis. The Linux/Windows jobs retain all ignored GPU and large-image regressions;
