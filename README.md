@@ -203,7 +203,7 @@ cargo test -p filter-app --locked large_image_exports -- --ignored --nocapture
 ```
 
 [The CI workflow](.github/workflows/ci.yml) runs on pull requests, merge-queue
-checks, pushes to `main` and manual dispatch. Its Ubuntu 24.04 and Windows 2025 jobs install stable Rust,
+checks, pushes to `main`, a weekly schedule (Mondays, 04:43 UTC) and manual dispatch. Its Ubuntu 24.04 and Windows 2025 jobs install stable Rust,
 check formatting and Clippy, and run the locked workspace tests. Both jobs explicitly
 run all ignored software-GPU tests serially, including the 36.6MP export regression;
 a missing adapter fails the job. Ubuntu installs Mesa lavapipe and selects its Vulkan
@@ -222,7 +222,7 @@ software-GPU regressions on lavapipe, with `cargo-llvm-cov` and uploads LCOV
 coverage and source analysis to SonarQube Cloud.
 Fork and Dependabot pull requests still run coverage but skip the authenticated
 analysis, and merge-queue runs only gate the merge. Pushes to `main`,
-same-repository pull requests and manual runs publish analysis using the repository's `SONAR_TOKEN` secret. Scanner packages use a weekly
+same-repository pull requests, weekly scheduled runs and manual runs publish analysis using the repository's `SONAR_TOKEN` secret. Scanner packages use a weekly
 cache saved only from `main`. The coverage report excludes only the slow
 large-image export regression, which continues to run in the Linux/Windows matrix.
 Unit-test modules live under each crate's `tests/unit` directory so coverage

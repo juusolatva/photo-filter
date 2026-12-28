@@ -7,6 +7,10 @@ on:
   merge_group:
     branches: [main]
     types: [checks_requested]
+  schedule:
+    # Weekly: catches breakage from new stable Rust or runner images on an
+    # unchanged main.
+    - cron: "43 4 * * 1"
   workflow_dispatch:
 
 permissions:
