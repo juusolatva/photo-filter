@@ -93,7 +93,10 @@ impl<R: Seek> Seek for Bounded<R> {
             SeekFrom::End(offset) => self.len.checked_add_signed(offset),
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek out of range"))?;
-        self.position = self.inner.seek(SeekFrom::Start(target))?;
+        // Reads past the end never reach `inner`, so keep its offset in range:
+        // operating systems reject very large ones.
+        self.inner.seek(SeekFrom::Start(target.min(self.len)))?;
+        self.position = target;
         Ok(self.position)
     }
 }

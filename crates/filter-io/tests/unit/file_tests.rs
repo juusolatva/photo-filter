@@ -18,7 +18,11 @@ fn bounded_reads_ignore_data_appended_after_opening() {
     bytes.clear();
     bounded.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"789");
-    for past_end in [SeekFrom::Start(10), SeekFrom::Start(12), SeekFrom::End(4)] {
+    for past_end in [
+        SeekFrom::Start(10),
+        SeekFrom::End(4),
+        SeekFrom::Start(u64::MAX),
+    ] {
         bounded.seek(past_end).unwrap();
         assert_eq!(bounded.read(&mut [0; 4]).unwrap(), 0);
     }

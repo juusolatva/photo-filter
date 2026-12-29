@@ -36,7 +36,8 @@ const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PIXELS: u64 = (2 * 1024 * 1024 * 1024 - 2 * MAX_METADATA_BYTES as u64) / 48;
 
-pub fn decode(path: &Path) -> Result<DecodedImage> {
+/// Open `path` with the decoder for its detected format. No pixels are decoded.
+fn open_decoder(path: &Path) -> Result<Box<dyn ImageDecoder>> {
     let file = file::open_bounded(
         path,
         "image",
@@ -48,19 +49,20 @@ pub fn decode(path: &Path) -> Result<DecodedImage> {
     let reader = ImageReader::new(std::io::BufReader::new(file)).with_guessed_format()?;
     // image's TIFF set_limits caps tag allocations at the pixel buffer size;
     // on small images that silently hides larger ICC profiles. Read metadata
-    // with the TIFF decoder's initial limits, then apply pixel limits below.
-    let mut decoder: Box<dyn ImageDecoder> = if reader.format() == Some(image::ImageFormat::Tiff) {
-        Box::new(
-            image::codecs::tiff::TiffDecoder::new(reader.into_inner())
-                .context("Unsupported or invalid image")?,
-        )
-    } else {
-        Box::new(
-            reader
-                .into_decoder()
-                .context("Unsupported or invalid image")?,
-        )
-    };
+    // with the TIFF decoder's initial limits, then `decode` applies pixel limits.
+    if reader.format() == Some(image::ImageFormat::Tiff) {
+        let decoder = image::codecs::tiff::TiffDecoder::new(reader.into_inner())
+            .context("Unsupported or invalid image")?;
+        return Ok(Box::new(decoder));
+    }
+    let decoder = reader
+        .into_decoder()
+        .context("Unsupported or invalid image")?;
+    Ok(Box::new(decoder))
+}
+
+pub fn decode(path: &Path) -> Result<DecodedImage> {
+    let mut decoder = open_decoder(path)?;
     let (w, h) = decoder.dimensions();
     ensure!(
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS,
