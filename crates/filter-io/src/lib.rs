@@ -10,6 +10,7 @@ use std::path::Path;
 mod export;
 pub mod file;
 pub mod lut;
+mod metadata;
 pub mod preset;
 pub mod resize;
 mod write;
@@ -36,52 +37,66 @@ const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PIXELS: u64 = (2 * 1024 * 1024 * 1024 - 2 * MAX_METADATA_BYTES as u64) / 48;
 
-/// Open `path` with the decoder for its detected format. No pixels are decoded.
-fn open_decoder(path: &Path) -> Result<Box<dyn ImageDecoder>> {
+/// A decoder that has read the image headers, and the profile found there.
+struct OpenImage {
+    decoder: Box<dyn ImageDecoder>,
+    icc_profile: Option<Vec<u8>>,
+}
+
+/// Open `path` with the decoder for its detected format and read its ICC
+/// profile. No pixels are decoded, and no ICC or EXIF block over the metadata
+/// limit is loaded.
+fn open_decoder(path: &Path) -> Result<OpenImage> {
     let file = file::open_bounded(
         path,
         "image",
         MAX_FILE_BYTES,
         "Input file exceeds the initial 512 MiB limit",
     )?;
-    // Pixel decoding also uses ImageReader's default 512 MiB allocation limit.
-    // This is a working-set estimate, not an OS-enforced RSS limit.
     let reader = ImageReader::new(std::io::BufReader::new(file)).with_guessed_format()?;
+    let format = reader.format();
+    let mut input = reader.into_inner();
+    metadata::check(&mut input, format)?;
     // image's TIFF set_limits caps tag allocations at the pixel buffer size;
     // on small images that silently hides larger ICC profiles. Read metadata
     // with the TIFF decoder's initial limits, then `decode` applies pixel limits.
-    if reader.format() == Some(image::ImageFormat::Tiff) {
-        let decoder = image::codecs::tiff::TiffDecoder::new(reader.into_inner())
-            .context("Unsupported or invalid image")?;
-        return Ok(Box::new(decoder));
+    if format == Some(image::ImageFormat::Tiff) {
+        let icc_profile = metadata::tiff_icc_profile(&mut input)?;
+        let decoder =
+            image::codecs::tiff::TiffDecoder::new(input).context("Unsupported or invalid image")?;
+        return Ok(OpenImage {
+            decoder: Box::new(decoder),
+            icc_profile,
+        });
     }
-    let decoder = reader
+    // Pixel decoding also uses ImageReader's default 512 MiB allocation limit.
+    // This is a working-set estimate, not an OS-enforced RSS limit.
+    let mut decoder = ImageReader::new(input)
+        .with_guessed_format()?
         .into_decoder()
         .context("Unsupported or invalid image")?;
-    Ok(Box::new(decoder))
+    let icc_profile = decoder.icc_profile()?;
+    Ok(OpenImage {
+        decoder: Box::new(decoder),
+        icc_profile,
+    })
 }
 
 pub fn decode(path: &Path) -> Result<DecodedImage> {
-    let mut decoder = open_decoder(path)?;
+    let OpenImage {
+        mut decoder,
+        icc_profile,
+    } = open_decoder(path)?;
     let (w, h) = decoder.dimensions();
     ensure!(
         w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS,
         "Image exceeds the initial 2 GiB working-memory budget (maximum {MAX_PIXELS} pixels)"
     );
-    let icc_profile = decoder.icc_profile()?;
-    ensure!(
-        icc_profile
-            .as_ref()
-            .is_none_or(|b| b.len() <= MAX_METADATA_BYTES),
-        "ICC metadata exceeds the 16 MiB limit"
-    );
     let exif_bytes = decoder.exif_metadata()?;
-    ensure!(
-        exif_bytes
-            .as_ref()
-            .is_none_or(|b| b.len() <= MAX_METADATA_BYTES),
-        "EXIF metadata exceeds the 16 MiB limit"
-    );
+    // `open_decoder` checked the file; this holds the decoders to the same limit.
+    for (kind, block) in [("ICC", &icc_profile), ("EXIF", &exif_bytes)] {
+        metadata::ensure_size(kind, block.as_ref().map_or(0, Vec::len) as u64)?;
+    }
     let source_orientation = decoder.orientation()?;
     decoder.set_limits(image::Limits::default())?;
     let mut image = image::DynamicImage::from_decoder(decoder)?;
