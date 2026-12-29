@@ -13,6 +13,10 @@ use uuid::Uuid;
 
 /// Check before parsing so opaque future operation payloads are bounded too.
 pub const MAX_PRESET_BYTES: usize = 16 * 1024 * 1024;
+/// Longest preset name, author or tag, in characters. The name is laid out as
+/// UI text, which the file limit alone would let grow to many MiB.
+pub const MAX_LABEL_CHARS: usize = 256;
+pub const MAX_TAGS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StackMode {
@@ -234,7 +238,23 @@ impl Preset {
                 "a preset with an embedded LUT needs schema version 2".into(),
             ));
         }
+        self.check_labels()?;
         EditState::default().apply(&self.patch, &Sections::ALL)
+    }
+    fn check_labels(&self) -> Result<(), ModelError> {
+        if self.tags.len() > MAX_TAGS {
+            return Err(ModelError(format!("preset has more than {MAX_TAGS} tags")));
+        }
+        let labels = [("name", &self.name), ("author", &self.author)];
+        let tags = self.tags.iter().map(|tag| ("tag", tag));
+        for (kind, text) in labels.into_iter().chain(tags) {
+            if text.chars().nth(MAX_LABEL_CHARS).is_some() {
+                return Err(ModelError(format!(
+                    "preset {kind} is longer than {MAX_LABEL_CHARS} characters"
+                )));
+            }
+        }
+        Ok(())
     }
     pub fn apply_to(&self, edit: &mut EditState, sections: &Sections) -> Result<(), ModelError> {
         if self.process_version != edit.process_version {

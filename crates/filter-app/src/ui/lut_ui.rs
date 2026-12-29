@@ -2,16 +2,13 @@
 //! strength and remove it. Grain has no controls yet; the vignette has its own
 //! section (`vignette_ui`). The LUT lives in `Finishing.lut` and `lut_strength`, so every
 //! action here is one ordinary undo step.
+use super::status_text;
 use eframe::egui;
 use filter_core::{
     edit::Finishing,
     lut::{CubeLut, LutSlot},
 };
 use std::sync::Arc;
-
-/// Longest error text shown, in characters. Parser messages are short; this
-/// bounds anything unexpected such as a long OS error.
-const MAX_STATUS_CHARS: usize = 300;
 
 /// A parsed file and the name to show if the LUT has no `TITLE`.
 pub struct Loaded {
@@ -58,8 +55,7 @@ impl LutUi {
         match result {
             Some(Ok(loaded)) => self.apply(*loaded, finishing),
             Some(Err(error)) => {
-                let text: String = error.chars().take(MAX_STATUS_CHARS).collect();
-                self.status = format!("Could not load LUT: {text}");
+                self.status = format!("Could not load LUT: {}", status_text(&error));
                 false
             }
             None => false,

@@ -1,5 +1,5 @@
 use super::{MAX_PRESET_BYTES, Preset, read, write};
-use filter_core::{edit::EditState, preset::Sections};
+use filter_core::{edit::EditState, pipeline::FilterOp, preset::Sections};
 use std::fs::File;
 #[cfg(unix)]
 use std::path::Path;
@@ -35,8 +35,18 @@ fn invalid_or_oversized_save_preserves_destination() {
     preset.patch.calibration.as_mut().unwrap().exposure = Some(99.0);
     assert!(write(&path, &preset).is_err());
     preset.patch.calibration.as_mut().unwrap().exposure = Some(0.0);
-    preset.name = "x".repeat(MAX_PRESET_BYTES);
-    assert!(write(&path, &preset).is_err());
+    // An opaque payload is the only part of a valid preset without its own limit.
+    let mut preset = Preset::from_json(include_str!(
+        "../../../filter-core/tests/fixtures/v1-future-node.pfpreset.json"
+    ))
+    .unwrap();
+    let node = &mut preset.patch.custom_stack.as_mut().unwrap()[0];
+    let FilterOp::Unknown(raw) = &mut node.op else {
+        panic!("fixture node should be opaque");
+    };
+    raw["payload"] = "x".repeat(MAX_PRESET_BYTES).into();
+    let error = write(&path, &preset).unwrap_err();
+    assert!(error.to_string().contains("16 MiB"), "{error:#}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
