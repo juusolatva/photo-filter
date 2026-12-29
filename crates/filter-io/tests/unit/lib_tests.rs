@@ -26,14 +26,8 @@ fn png_decode_applies_orientation_once_and_preserves_metadata() {
         73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
     ];
     let icc = ColorProfile::new_srgb().encode().unwrap();
-    let path = std::env::temp_dir().join(format!(
-        "photo-filter-orientation-{}-{}.png",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("orientation.png");
     let file = std::fs::File::create(&path).unwrap();
     let mut encoder = image::codecs::png::PngEncoder::new(file);
     encoder.set_exif_metadata(exif).unwrap();
@@ -46,9 +40,7 @@ fn png_decode_applies_orientation_once_and_preserves_metadata() {
             image::ExtendedColorType::Rgba8,
         )
         .unwrap();
-    let decoded = decode(&path);
-    std::fs::remove_file(path).unwrap();
-    let decoded = decoded.unwrap();
+    let decoded = decode(&path).unwrap();
     assert_eq!((decoded.buffer.width(), decoded.buffer.height()), (1, 2));
     assert_eq!(decoded.source_orientation, Orientation::Rotate90);
     assert_eq!(decoded.icc_profile, Some(icc));
@@ -60,7 +52,8 @@ fn png_decode_applies_orientation_once_and_preserves_metadata() {
 #[test]
 fn tagged_grayscale_png_opens_in_working_space() {
     use image::ImageEncoder;
-    let path = std::env::temp_dir().join(format!("photo-filter-gray-{}.png", std::process::id()));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gray.png");
     let mut encoder = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
     encoder
         .set_icc_profile(ColorProfile::new_gray_with_gamma(2.2).encode().unwrap())
@@ -68,9 +61,8 @@ fn tagged_grayscale_png_opens_in_working_space() {
     encoder
         .write_image(&[128, 64], 1, 1, image::ExtendedColorType::La8)
         .unwrap();
-    let decoded = decode(&path);
-    std::fs::remove_file(path).unwrap();
-    let p = decoded.unwrap().buffer.pixels()[0].map(f16::to_f32);
+    let decoded = decode(&path).unwrap();
+    let p = decoded.buffer.pixels()[0].map(f16::to_f32);
     let expected = (128.0_f32 / 255.0).powf(2.2);
     for c in &p[..3] {
         assert!((c - expected).abs() < 0.005, "{p:?}");
@@ -80,8 +72,8 @@ fn tagged_grayscale_png_opens_in_working_space() {
 #[test]
 fn oversized_metadata_is_rejected() {
     use image::ImageEncoder;
-    let path =
-        std::env::temp_dir().join(format!("photo-filter-metadata-{}.png", std::process::id()));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("metadata.png");
     let mut encoder = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
     encoder
         .set_exif_metadata(vec![0; MAX_METADATA_BYTES + 1])
@@ -90,7 +82,6 @@ fn oversized_metadata_is_rejected() {
         .write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
         .unwrap();
     let error = decode(&path).err().unwrap();
-    std::fs::remove_file(path).unwrap();
     assert!(
         error.to_string().contains("EXIF metadata exceeds"),
         "{error:#}"
