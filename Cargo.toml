@@ -17,8 +17,8 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 half = { version = "2.7", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 wgpu = "30"
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "persistence", "wayland", "x11"] }
-egui-wgpu = "0.37"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "persistence", "wayland", "x11"] }
+egui-wgpu = "0.38"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "tiff"] }
 moxcms = { version = "0.9.2", features = ["extended_range"] }
 rfd = "0.18"
