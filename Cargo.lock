@@ -768,7 +768,9 @@ name = "filter-io"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fdeflate",
  "filter-core",
+ "flate2",
  "half",
  "image",
  "kamadak-exif",

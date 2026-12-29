@@ -122,6 +122,43 @@ fn preset_input_byte_limit_is_checked_before_parsing() {
 }
 
 #[test]
+fn preset_labels_are_limited_on_load_and_save() {
+    let mut preset = Preset::from_json(PARTIAL).unwrap();
+    // Characters, not bytes, are counted.
+    let longest = "ä".repeat(MAX_LABEL_CHARS);
+    preset.name = longest.clone();
+    preset.author = longest.clone();
+    preset.tags = vec![longest.clone(); MAX_TAGS];
+    assert_eq!(
+        Preset::from_json(&preset.to_json().unwrap()).unwrap(),
+        preset
+    );
+
+    let too_long = longest.clone() + "x";
+    type Edit<'a> = &'a dyn Fn(&mut Preset);
+    let edits: [(&str, Edit); 4] = [
+        ("name is longer", &|p| p.name = too_long.clone()),
+        ("author is longer", &|p| p.author = too_long.clone()),
+        ("tag is longer", &|p| {
+            p.tags[MAX_TAGS - 1] = too_long.clone()
+        }),
+        ("more than 256 tags", &|p| p.tags.push(String::new())),
+    ];
+    for (expected, edit) in edits {
+        let mut invalid = preset.clone();
+        edit(&mut invalid);
+        // Serialize directly: `to_json` validates too.
+        let json = serde_json::to_string(&invalid).unwrap();
+        for error in [
+            Preset::from_json(&json).unwrap_err(),
+            invalid.to_json().unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+}
+
+#[test]
 fn estimated_bytes_count_curves_names_and_opaque_payloads() {
     let neutral = EditState::default();
     let base = neutral.estimated_bytes();

@@ -13,6 +13,7 @@ use crate::ui::lut_ui::{Actions as LutActions, Loaded as LoadedLut, LutUi};
 use crate::ui::mixer_ui::MixerUi;
 use crate::ui::preset_ui::{Action as PresetAction, PresetUi};
 use crate::ui::probe_ui::{ProbeUi, source_pixel};
+use crate::ui::status_text;
 use crate::view::{Canvas, ViewInput, ViewState};
 use anyhow::Context as _;
 use eframe::egui;
@@ -511,7 +512,7 @@ impl PhotoApp {
             DialogResult::PresetSave(result) => {
                 self.presets.status = match result {
                     Some(Ok(path)) => format!("Saved preset {}", path.display()),
-                    Some(Err(error)) => format!("Could not save preset: {error}"),
+                    Some(Err(error)) => format!("Could not save preset: {}", status_text(&error)),
                     None => "Preset saving cancelled".into(),
                 };
             }

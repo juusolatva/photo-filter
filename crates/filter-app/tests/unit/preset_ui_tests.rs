@@ -19,6 +19,22 @@ fn superseded_load_reports_cancellation_without_staging_the_result() {
 }
 
 #[test]
+fn load_errors_that_quote_the_file_are_shortened() {
+    let key = "k".repeat(1 << 20);
+    let error = Preset::from_json(&format!(r#"{{"{key}":0,"{key}":0}}"#)).unwrap_err();
+    assert!(error.0.len() > key.len());
+    let mut panel = PresetUi::default();
+    panel.finish_load(true, Some(Err(error.0)));
+    assert!(
+        panel
+            .status
+            .starts_with("Could not load preset: duplicate key")
+    );
+    assert!(panel.status.ends_with('…'));
+    assert!(panel.status.chars().count() < 350);
+}
+
+#[test]
 fn selective_apply_and_capture_preserve_omission_and_explicit_zero() {
     let mut edit = EditState::default();
     edit.calibration.exposure = 2.0;

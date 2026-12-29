@@ -1,8 +1,9 @@
+use super::status_text;
 use eframe::egui;
 use filter_core::{
     cpu_eval::BasicAdjustments,
     edit::{EditState, ModelError},
-    preset::{Preset, PresetPatch, Sections},
+    preset::{MAX_LABEL_CHARS, Preset, PresetPatch, Sections},
 };
 
 pub enum Action {
@@ -45,9 +46,14 @@ impl PresetUi {
                 self.status =
                     "Choose sections, then apply. Unchecked sections stay unchanged.".into();
             }
-            Some(Err(error)) => self.status = format!("Could not load preset: {error}"),
+            Some(Err(error)) => self.set_error("load preset", &error),
             None => self.status = "Preset loading cancelled".into(),
         }
+    }
+
+    /// Errors can quote text from the file, such as a repeated key.
+    fn set_error(&mut self, action: &str, error: &str) {
+        self.status = format!("Could not {action}: {}", status_text(error));
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, edit: &EditState, enabled: bool) -> Option<Action> {
@@ -96,7 +102,7 @@ impl PresetUi {
                     self.status = format!("Applied {}", preset.name);
                     action = Some(Action::Apply(Box::new(next)));
                 }
-                Err(error) => self.status = format!("Could not apply: {error}"),
+                Err(error) => self.set_error("apply", &error.0),
             }
         }
         if ui.button("Close loaded preset").clicked() {
@@ -108,7 +114,7 @@ impl PresetUi {
 
     fn save_controls(&mut self, ui: &mut egui::Ui, edit: &EditState) -> Option<Action> {
         ui.label("Save current adjustments");
-        ui.text_edit_singleline(&mut self.name);
+        ui.add(egui::TextEdit::singleline(&mut self.name).char_limit(MAX_LABEL_CHARS));
         ui.collapsing("Sections to save", |ui| {
             section_checkboxes(ui, &mut self.save_sections, Sections::ALL);
         });
@@ -127,7 +133,7 @@ impl PresetUi {
         ) {
             Ok(preset) => Some(Action::Save(Box::new(preset))),
             Err(error) => {
-                self.status = format!("Could not save: {error}");
+                self.set_error("save", &error.0);
                 None
             }
         }
