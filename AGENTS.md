@@ -27,4 +27,5 @@ Native Rust/egui photo editor for Linux and Windows. Read `README.md` for implem
 ## CodeScene
 
 - After changing code, run the CodeScene MCP's `code_health_review` on the changed source files. If Code Health drops, fix the issues, review again, and confirm with `code_health_score`.
-- Before finishing, run `pre_commit_code_health_safeguard` and only stop when it passes. If the tools are unavailable, say that the check was skipped.
+- Before finishing, run `pre_commit_code_health_safeguard` and only stop when it passes.
+- If the CodeScene tools are unavailable, skip both checks and say so.
