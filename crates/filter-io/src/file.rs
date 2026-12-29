@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
-    io::Read,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -48,6 +48,57 @@ pub fn read_regular(path: &Path, what: &str, limit: usize, too_large: &str) -> R
         .with_context(|| format!("Could not read {what} file"))?;
     ensure!(bytes.len() <= limit, "{too_large}");
     Ok(bytes)
+}
+
+/// Open a regular file of at most `limit` bytes for streaming and seeking. Reads
+/// stop at the length checked here, so data appended later is never seen.
+pub fn open_bounded(path: &Path, what: &str, limit: u64, too_large: &str) -> Result<Bounded<File>> {
+    let file = open_regular(path, what)?;
+    let len = file.metadata()?.len();
+    ensure!(len <= limit, "{too_large}");
+    Ok(Bounded {
+        inner: file,
+        position: 0,
+        len,
+    })
+}
+
+/// A reader that ends at a fixed length. Like `File`, and unlike `io::Take`, it
+/// allows seeking past the end, where reads return no data.
+#[derive(Debug)]
+pub struct Bounded<R> {
+    inner: R,
+    position: u64,
+    len: u64,
+}
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.position);
+        let max = buf
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        if max == 0 {
+            return Ok(0);
+        }
+        let read = self.inner.read(&mut buf[..max])?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+impl<R: Seek> Seek for Bounded<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.len.checked_add_signed(offset),
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek out of range"))?;
+        // Reads past the end never reach `inner`, so keep its offset in range:
+        // operating systems reject very large ones.
+        self.inner.seek(SeekFrom::Start(target.min(self.len)))?;
+        self.position = target;
+        Ok(self.position)
+    }
 }
 
 /// Atomically replace `path` with the bytes `write` produces. The caller owns
@@ -125,3 +176,7 @@ fn resolve_link(path: &Path, what: &str) -> Result<Option<PathBuf>> {
         Err(error) => Err(error).with_context(|| format!("Could not inspect {what} destination")),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/file_tests.rs"]
+mod tests;
