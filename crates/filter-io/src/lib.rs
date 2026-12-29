@@ -37,11 +37,12 @@ const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PIXELS: u64 = (2 * 1024 * 1024 * 1024 - 2 * MAX_METADATA_BYTES as u64) / 48;
 
 pub fn decode(path: &Path) -> Result<DecodedImage> {
-    let file = file::open_regular(path, "image")?;
-    ensure!(
-        file.metadata()?.len() <= MAX_FILE_BYTES,
-        "Input file exceeds the initial 512 MiB limit"
-    );
+    let file = file::open_bounded(
+        path,
+        "image",
+        MAX_FILE_BYTES,
+        "Input file exceeds the initial 512 MiB limit",
+    )?;
     // Pixel decoding also uses ImageReader's default 512 MiB allocation limit.
     // This is a working-set estimate, not an OS-enforced RSS limit.
     let reader = ImageReader::new(std::io::BufReader::new(file)).with_guessed_format()?;
