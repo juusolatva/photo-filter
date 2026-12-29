@@ -51,6 +51,43 @@ fn stack_limits_apply_to_import_append_replace_and_edit_deserialization() {
 }
 
 #[test]
+fn stack_byte_limit_stops_repeated_appends_of_a_large_opaque_node() {
+    let mut preset = Preset::from_json(FUTURE_NODE).unwrap();
+    preset.patch.custom_stack_mode = StackMode::Append;
+    let nodes = preset.patch.custom_stack.as_mut().unwrap();
+    nodes.truncate(1);
+    let FilterOp::Unknown(raw) = &mut nodes[0].op else {
+        panic!("fixture node should be opaque");
+    };
+    raw["payload"] = json!("x".repeat(15 << 20));
+
+    let mut edit = EditState::default();
+    for _ in 0..4 {
+        preset.apply_to(&mut edit, &Sections::ALL).unwrap();
+    }
+    let before = edit.clone();
+    let error = preset.apply_to(&mut edit, &Sections::ALL).unwrap_err();
+    assert!(error.to_string().contains("64 MiB"), "{error}");
+    assert_eq!(edit, before);
+
+    // Other sections still apply, and replacing the full stack stays legal.
+    let no_stack = Sections {
+        custom_stack: false,
+        ..Sections::ALL
+    };
+    preset.apply_to(&mut edit, &no_stack).unwrap();
+    preset.patch.custom_stack_mode = StackMode::Replace;
+    preset.apply_to(&mut edit, &Sections::ALL).unwrap();
+    assert_eq!(edit.custom_stack.len(), 1);
+
+    // A single patch over the limit is rejected as well.
+    let node = edit.custom_stack[0].clone();
+    preset.patch.custom_stack = Some(vec![node; 5]);
+    assert!(preset.apply_to(&mut edit, &Sections::ALL).is_err());
+    assert!(preset.to_json().is_err());
+}
+
+#[test]
 fn preset_input_byte_limit_is_checked_before_parsing() {
     let mut at_limit = PARTIAL.to_owned();
     at_limit.extend(std::iter::repeat_n(' ', MAX_PRESET_BYTES - at_limit.len()));
