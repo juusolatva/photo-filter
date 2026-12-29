@@ -167,10 +167,10 @@ impl CanvasImage {
         source_pixel(pointer, self.viewport, self.image, self.size)
     }
 }
-fn header(title: &str) -> egui::CollapsingHeader {
+fn header(title: &str) -> egui::CollapsingHeader<'_> {
     egui::CollapsingHeader::new(title)
 }
-fn open_header(title: &str) -> egui::CollapsingHeader {
+fn open_header(title: &str) -> egui::CollapsingHeader<'_> {
     header(title).default_open(true)
 }
 /// Reserve fixed-height panel space for a readout painted later in the frame.

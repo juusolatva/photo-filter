@@ -185,7 +185,7 @@ Its uncompressed pixel payload is capped at 512 MiB, excluding headers/profile/s
 the current import pixel budget keeps app exports below that bound. TIFF metadata is read
 before applying pixel decoding limits so small tagged images retain their ICC profiles.
 
-Rust 1.95 or newer is required by the locked GUI dependencies; the workspace uses edition 2024. The lockfile pins compatible eframe/egui-wgpu 0.37 and wgpu 30. Linux needs a Vulkan driver and the X11 or Wayland runtime libraries. Native file dialogs use `xdg-desktop-portal` and an installed portal backend; command-line paths and drop remain available without it. `--software-gpu` requires Mesa lavapipe on Linux or a WARP adapter on Windows. `WGPU_BACKEND` can restrict selection to `vulkan`, `dx12` or `metal`; GL is rejected.
+Rust 1.95 or newer is required by the locked GUI dependencies; the workspace uses edition 2024. The lockfile pins compatible eframe/egui-wgpu 0.38 and wgpu 30. Linux needs a Vulkan driver and the X11 or Wayland runtime libraries. Native file dialogs use `xdg-desktop-portal` and an installed portal backend; command-line paths and drop remain available without it. `--software-gpu` requires Mesa lavapipe on Linux or a WARP adapter on Windows. `WGPU_BACKEND` can restrict selection to `vulkan`, `dx12` or `metal`; GL is rejected.
 
 ```sh
 cargo fmt --all --check

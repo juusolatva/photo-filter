@@ -6,9 +6,13 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    ignore:
+      # egui-wgpu decides which wgpu major version works. Raise wgpu by hand
+      # when an egui release moves to a new one.
+      - dependency-name: wgpu
+        update-types: ["version-update:semver-major"]
     groups:
-      # eframe, egui-wgpu and wgpu must resolve to compatible versions, so
-      # update them together, including breaking releases.
+      # Released together, so update them together, including breaking releases.
       gui-stack:
         patterns:
           - eframe
