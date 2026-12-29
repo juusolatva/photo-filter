@@ -81,8 +81,8 @@ writing JSON. These methods do not access files. Serde deserialization of an
 Use `EditState::validate()` after constructing or modifying an edit in Rust.
 
 Preset imports are capped at 16 MiB before parsing, including opaque operation
-payloads. Stacks are capped at 256 nodes; append/replace checks run before cloning
-the edit. These are library limits; file-reading callers must also bound the
+payloads. Stacks are capped at 256 nodes and 64 MiB of estimated memory, including
+opaque payloads; append/replace checks run before cloning the edit. These are library limits; file-reading callers must also bound the
 bytes they read before building an input string.
 
 `process_version: 1` pins algorithm behavior and the linear Rec.2020 working

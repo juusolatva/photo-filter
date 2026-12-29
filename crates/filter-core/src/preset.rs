@@ -2,7 +2,7 @@
 use crate::{
     edit::{
         CalibrationPatch, ColorPatch, CurvesPatch, DetailPatch, EditState, FinishingPatch,
-        MAX_STACK_NODES, ModelError, ProcessVersion, TonePatch,
+        ModelError, ProcessVersion, TonePatch, check_stack_limits,
     },
     lut::LutSlot,
     pipeline::FilterNode,
@@ -82,7 +82,7 @@ impl EditState {
             .custom_stack
             .as_ref()
             .filter(|_| sections.custom_stack);
-        self.check_stack_room(nodes.map(Vec::len), patch.custom_stack_mode)?;
+        self.check_stack_room(nodes.map(Vec::as_slice), patch.custom_stack_mode)?;
         let mut next = self.clone();
         macro_rules! merge {
             ($($field:ident),*) => {$(
@@ -97,21 +97,18 @@ impl EditState {
         *self = next;
         Ok(())
     }
-    /// Fails when the stack, or the stack after adding `incoming` nodes in
-    /// `mode`, would exceed [`MAX_STACK_NODES`].
-    fn check_stack_room(&self, incoming: Option<usize>, mode: StackMode) -> Result<(), ModelError> {
-        let retained = match mode {
-            StackMode::Append => self.custom_stack.len(),
-            StackMode::Replace => 0,
-        };
-        let too_many = self.custom_stack.len() > MAX_STACK_NODES
-            || incoming.is_some_and(|n| n > MAX_STACK_NODES - retained);
-        if too_many {
-            return Err(ModelError(format!(
-                "custom stack exceeds {MAX_STACK_NODES} nodes"
-            )));
+    /// Fails when adding `incoming` nodes in `mode` would exceed the custom-stack
+    /// limits. Runs before any cloning; `validate` checks the final edit.
+    fn check_stack_room(
+        &self,
+        incoming: Option<&[FilterNode]>,
+        mode: StackMode,
+    ) -> Result<(), ModelError> {
+        match (incoming, mode) {
+            (None, _) => Ok(()),
+            (Some(nodes), StackMode::Replace) => check_stack_limits(&[nodes]),
+            (Some(nodes), StackMode::Append) => check_stack_limits(&[&self.custom_stack, nodes]),
         }
-        Ok(())
     }
     /// Append or replace stack nodes; each copy gets a fresh id.
     fn apply_stack(&mut self, nodes: &[FilterNode], mode: StackMode) {

@@ -14,6 +14,9 @@ use std::fmt;
 
 /// Interactive stacks are bounded independently of their encoded preset size.
 pub const MAX_STACK_NODES: usize = 256;
+/// Estimated in-memory bytes of a whole custom stack. Opaque payloads make node
+/// count alone too weak: repeated appends could otherwise retain gigabytes.
+pub const MAX_STACK_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelError(pub String);
@@ -592,19 +595,10 @@ impl EditState {
         .iter()
         .map(|curve| std::mem::size_of_val(curve.0.as_slice()))
         .sum::<usize>();
-        let nodes = self
-            .custom_stack
-            .iter()
-            .map(|node| {
-                std::mem::size_of::<FilterNode>()
-                    + node.name.len()
-                    + match &node.op {
-                        crate::pipeline::FilterOp::Known(_) => 0,
-                        crate::pipeline::FilterOp::Unknown(raw) => json_bytes(raw),
-                    }
-            })
-            .sum::<usize>();
-        std::mem::size_of::<Self>() + curves + nodes + self.finishing.lut.estimated_bytes()
+        std::mem::size_of::<Self>()
+            + curves
+            + stack_bytes(&self.custom_stack)
+            + self.finishing.lut.estimated_bytes()
     }
 
     pub fn validate(&self) -> Result<(), ModelError> {
@@ -622,11 +616,7 @@ impl EditState {
         self.detail.validate_ranges()?;
         self.finishing.validate()?;
         self.finishing.validate_ranges()?;
-        if self.custom_stack.len() > MAX_STACK_NODES {
-            return Err(ModelError(format!(
-                "custom stack exceeds {MAX_STACK_NODES} nodes"
-            )));
-        }
+        check_stack_limits(&[&self.custom_stack])?;
         let mut ids = std::collections::HashSet::new();
         for node in &self.custom_stack {
             node.validate()?;
@@ -636,6 +626,38 @@ impl EditState {
         }
         Ok(())
     }
+}
+
+/// Fails when `parts`, taken together as one custom stack, would exceed
+/// [`MAX_STACK_NODES`] or [`MAX_STACK_BYTES`].
+pub(crate) fn check_stack_limits(parts: &[&[FilterNode]]) -> Result<(), ModelError> {
+    if parts.iter().map(|nodes| nodes.len()).sum::<usize>() > MAX_STACK_NODES {
+        return Err(ModelError(format!(
+            "custom stack exceeds {MAX_STACK_NODES} nodes"
+        )));
+    }
+    if parts.iter().map(|nodes| stack_bytes(nodes)).sum::<usize>() > MAX_STACK_BYTES {
+        return Err(ModelError(format!(
+            "custom stack exceeds {} MiB in memory",
+            MAX_STACK_BYTES >> 20
+        )));
+    }
+    Ok(())
+}
+
+/// Estimated bytes of stack nodes, including names and opaque payloads.
+fn stack_bytes(nodes: &[FilterNode]) -> usize {
+    nodes
+        .iter()
+        .map(|node| {
+            std::mem::size_of::<FilterNode>()
+                + node.name.len()
+                + match &node.op {
+                    crate::pipeline::FilterOp::Known(_) => 0,
+                    crate::pipeline::FilterOp::Unknown(raw) => json_bytes(raw),
+                }
+        })
+        .sum()
 }
 
 /// Heap estimate for an opaque JSON value, walked iteratively so that values
