@@ -97,14 +97,13 @@ impl EditState {
         *self = next;
         Ok(())
     }
-    /// Fails when the stack, or the stack after adding `incoming` nodes in
-    /// `mode`, would exceed the custom-stack limits. Runs before any cloning.
+    /// Fails when adding `incoming` nodes in `mode` would exceed the custom-stack
+    /// limits. Runs before any cloning; `validate` checks the final edit.
     fn check_stack_room(
         &self,
         incoming: Option<&[FilterNode]>,
         mode: StackMode,
     ) -> Result<(), ModelError> {
-        check_stack_limits(&[&self.custom_stack])?;
         match (incoming, mode) {
             (None, _) => Ok(()),
             (Some(nodes), StackMode::Replace) => check_stack_limits(&[nodes]),

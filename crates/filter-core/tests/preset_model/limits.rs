@@ -88,6 +88,30 @@ fn stack_byte_limit_stops_repeated_appends_of_a_large_opaque_node() {
 }
 
 #[test]
+fn stack_byte_limit_applies_when_loading_presets_and_edits() {
+    // Small JSON values take far more memory than text, so a file well under the
+    // input limit can still exceed the stack limit.
+    let count = MAX_STACK_BYTES / std::mem::size_of::<Value>() + 1;
+    let dense = Value::Array(vec![json!(0); count]);
+
+    let mut preset: Value = serde_json::from_str(FUTURE_NODE).unwrap();
+    preset["patch"]["custom_stack"][0]["op"]["payload"] = dense.clone();
+    let json = preset.to_string();
+    assert!(json.len() < MAX_PRESET_BYTES);
+    let error = Preset::from_json(&json).unwrap_err();
+    assert!(error.to_string().contains("64 MiB"), "{error}");
+
+    let mut edit = EditState::default();
+    let small = Preset::from_json(FUTURE_NODE).unwrap();
+    small.apply_to(&mut edit, &Sections::ALL).unwrap();
+    let mut raw = serde_json::to_value(&edit).unwrap();
+    serde_json::from_value::<EditState>(raw.clone()).unwrap();
+    raw["custom_stack"][0]["op"]["payload"] = dense;
+    let error = serde_json::from_value::<EditState>(raw).unwrap_err();
+    assert!(error.to_string().contains("64 MiB"), "{error}");
+}
+
+#[test]
 fn preset_input_byte_limit_is_checked_before_parsing() {
     let mut at_limit = PARTIAL.to_owned();
     at_limit.extend(std::iter::repeat_n(' ', MAX_PRESET_BYTES - at_limit.len()));
