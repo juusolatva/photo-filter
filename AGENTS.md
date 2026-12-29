@@ -23,3 +23,9 @@ Native Rust/egui photo editor for Linux and Windows. Read `README.md` for implem
 - CI runs Linux/Vulkan (lavapipe) and Windows/DX12 (WARP). Do not relax rendering tolerances to conceal adapter-specific failures; inspect coordinates, color transforms and alpha handling first.
 - Headless checks do not establish native dialog behavior, desktop responsiveness or refinement latency. Report those limits accurately.
 - Update the relevant docs and implementation status in `PLAN.md` when behavior changes.
+
+## CodeScene
+
+- After changing code, run the CodeScene MCP's `code_health_review` on the changed source files. If Code Health drops, fix the issues, review again, and confirm with `code_health_score`.
+- Before finishing, run `pre_commit_code_health_safeguard` and only stop when it passes.
+- If the CodeScene tools are unavailable, skip both checks and say so.
