@@ -27,8 +27,8 @@ struct Args {
     path: Option<std::path::PathBuf>,
 }
 
-/// Parse the command line. Returns None after printing `--help`; exits on a
-/// second image path.
+/// Parse the command line. Returns None after printing `--help` or `--version`;
+/// exits on a second image path.
 fn parse_args() -> Option<Args> {
     let mut args = Args {
         software: false,
@@ -38,7 +38,10 @@ fn parse_args() -> Option<Args> {
         if arg == "--software-gpu" {
             args.software = true;
         } else if arg == "--help" || arg == "-h" {
-            println!("Photo Filter Studio\nUsage: filter-app [--software-gpu] [IMAGE]");
+            println!("Photo Filter Studio\nUsage: filter-app [--software-gpu] [--version] [IMAGE]");
+            return None;
+        } else if arg == "--version" || arg == "-V" {
+            println!("filter-app {}", env!("CARGO_PKG_VERSION"));
             return None;
         } else if args.path.is_none() {
             args.path = Some(std::path::PathBuf::from(arg));
