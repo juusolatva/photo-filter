@@ -28,6 +28,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'LICENSE'
+      - 'README.md'
       - '.github/scripts/smoke-linux.sh'
       - '.github/workflows/release-binaries.yml'
   pull_request:
@@ -35,6 +37,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'LICENSE'
+      - 'README.md'
       - '.github/scripts/smoke-linux.sh'
       - '.github/workflows/release-binaries.yml'
   workflow_dispatch:
