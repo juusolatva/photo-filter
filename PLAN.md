@@ -622,7 +622,7 @@ the Vignette status paragraph). Grain and halation still wait for the executor.
 
 ## 9. Phased Implementation Roadmap
 
-### Status at a glance (2026-12-02)
+### Status at a glance (2026-12-30)
 
 The dated status notes under each phase record what landed and how it was
 verified; this table is the current summary. Native desktop interaction and
