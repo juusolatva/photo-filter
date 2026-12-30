@@ -13,6 +13,12 @@ For hands-on checks, use the [Linux and Windows test checklist](docs/manual-test
 
 Implemented: background JPEG/PNG/WebP/TIFF loading, EXIF orientation, embedded ICC conversion to straight linear Rec.2020 in half-float storage, alpha-aware 2048px proxies, and a GPU basic-adjustment viewport with fit, pan and pointer-centered zoom. Opening another image discards stale decode results. Images exceeding the initial per-image 2 GiB estimated working budget are rejected with an error. Input files are capped at 512 MiB (data appended while decoding is ignored), and ICC/EXIF metadata at 16 MiB each, checked before it is loaded or decompressed; decoder limits also apply. These are allocation guards, not a hard process memory limit. Tagged grayscale profiles are converted using their original single-channel layout.
 
+## Installing
+
+Packages for Linux and Windows (x86_64) are on the [Releases](https://github.com/juusolatva/photo-filter/releases) page, each with a `.sha256` file (check it with `sha256sum -c FILE.sha256`). Unpack one and run `filter-app` (`filter-app.exe` on Windows). The Linux package needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later), a Vulkan driver and the X11 or Wayland runtime libraries. On glibc older than 2.39 the loader prints a harmless notice about a weak version. To check that a download was built by this repository's release workflow, run `gh attestation verify FILE --repo juusolatva/photo-filter`. `filter-app --version` prints the version. Maintainers: see [Releasing](docs/releasing.md).
+
+## Running from source
+
 ```sh
 cargo run -p filter-app -- path/to/photo.jpg
 cargo run -p filter-app -- --software-gpu path/to/photo.png

@@ -641,7 +641,8 @@ responsiveness are not covered by the headless tests anywhere below.
 | Custom filter stack (Layer 2) | Model only | Execution, node UI |
 | `.cube` export, film look groups | Open | Phase 4 |
 | Output gamut compression, display dithering | Open | Display/export clip to sRGB |
-| CI (Linux lavapipe, Windows WARP), SonarQube coverage | Done | Release binaries |
+| CI (Linux lavapipe, Windows WARP), SonarQube coverage | Done | — |
+| Release binaries (`docs/releasing.md`) | Workflow added | First release (v0.1.0) |
 | `filter-cli` | Export path shared, CLI not started | Phase 5 |
 | Camera RAW | Future | Phase 6 |
 
@@ -1135,7 +1136,9 @@ workspace tests and every ignored software-GPU test, including the 36.6MP export
 regression. Software-GPU tests honor backend selection and log their adapters; absent adapters fail
 rather than skip. GPU tests run serially to bound memory/device pressure. Read-only permissions,
 immutable action pins, main-only cache saves, timeouts and cancellation of superseded runs are
-configured. CI also runs weekly on `main` (since 2026-12-28). Release packaging, CLI work and native desktop checks remain pending.
+configured. CI also runs weekly on `main` (since 2026-12-28). `release-binaries.yml` builds, startup-checks and packages
+Linux and Windows binaries and drafts a release from a version tag (added 2026-12-30; no release yet).
+CLI work and native desktop checks remain pending.
 
 SonarQube CI status (2026-11-17): a separate 30-minute Ubuntu job generates LCOV from locked
 workspace tests, including ignored software-GPU regressions on lavapipe, with pinned
