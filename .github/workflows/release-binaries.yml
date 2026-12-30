@@ -213,15 +213,22 @@ jobs:
         run: |
           $app = Start-Process dist/filter-app.exe -ArgumentList '--software-gpu' -NoNewWindow -PassThru
           $null = $app.Handle # Keeps ExitCode available after the process exits
-          Start-Sleep -Seconds 15
-          $app.Refresh()
+          # The window shows only after the first frame, which can take a while
+          # on a slow runner. Once it shows, the app must stay open.
+          $title = ''
+          $deadline = (Get-Date).AddSeconds(90)
+          while (-not $app.HasExited -and $title -ne 'Photo Filter Studio' -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 1
+            $app.Refresh()
+            $title = $app.MainWindowTitle
+          }
+          if ($title -eq 'Photo Filter Studio') { Start-Sleep -Seconds 5 }
           if ($app.HasExited) {
             throw "the app exited with status $($app.ExitCode) instead of staying open"
           }
-          $title = $app.MainWindowTitle
           $app.Kill()
           if ($title -ne 'Photo Filter Studio') {
-            throw "the app opened no window (title: '$title')"
+            throw "the app opened no window within 90 seconds (title: '$title')"
           }
           Write-Host 'the app started and opened its window'
 
