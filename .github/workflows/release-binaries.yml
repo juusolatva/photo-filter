@@ -222,7 +222,7 @@ jobs:
             $app.Refresh()
             $title = $app.MainWindowTitle
           }
-          if (-not $app.HasExited) { Start-Sleep -Seconds 5 }
+          if ($title -eq 'Photo Filter Studio') { Start-Sleep -Seconds 5 }
           if ($app.HasExited) {
             throw "the app exited with status $($app.ExitCode) instead of staying open"
           }
